@@ -7,7 +7,7 @@
 - [x] 暂存并提交 LLM 自学类变更
 - [x] 暂存并提交 投资自学类变更
 - [x] 暂存并提交 其他文档类变更
-- [ ] 将分类提交推送到远端分支并核对结果
+- [x] 将分类提交推送到远端分支并核对结果
 
 ## Category Rules
 - 科研：`shcolar/` 下的代码、Markdown、LaTeX、配置文件；不含 `models/`、`predict/`、`results/`、`figures/`、`__pycache__/`、`.svg/.npz/.npy/.mat/.pth/.zip/.pdf`
@@ -16,9 +16,9 @@
 - 其他文档：`.agents/`、`.claude/`、根目录说明文件中符合“文档/脚本/配置”条件的文件
 
 ## Review
-- [ ] 每个分类提交前复核暂存区，确认没有大文件混入
+- [x] 每个分类提交前复核暂存区，确认没有大文件混入
 - [x] 每个分类提交后记录 commit 哈希
-- [ ] 推送后确认远端分支包含全部分类提交
+- [x] 推送后确认远端分支包含全部分类提交
 
 ## Commit Log
 - `5ba55c4` `feat(research): add LCE and paper workflow materials`
