@@ -1,0 +1,4 @@
+interface:
+  display_name: "Quant Trading Memory"
+  short_description: "Quant backtest workflow with history memory and Tushare bridge"
+  default_prompt: "Use this skill for quant_trading strategy/backtest work, call Tushare when needed, and always record outcomes into history memory."
