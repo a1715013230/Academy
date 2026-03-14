@@ -1,0 +1,53 @@
+program: train_with_orientation_xy.py
+
+project: lce-forward-sweep-xy-new
+
+name: ablation-encode-model-batchsize
+
+method: grid
+
+metric:
+  name: val_r2
+  goal: maximize
+
+parameters:
+  model_type:
+    distribution: categorical
+    values: ['resnet', 'unet16_resse_attn_medium', 'unet16']
+
+  material_encoding_type:
+    distribution: categorical
+    values: ['2channel', '3channel', '3channel_no_is', 'simple_shift']
+
+  batch_size:
+    value: 256
+
+  learning_rate:
+    value: 1e-5
+  weight_decay:
+    value: 3e-3
+  bc_loss_weight:
+    value: 0.0
+  loss_type:
+    value: 'mse'
+  random_seed:
+    value: 42
+
+  use_cosine_scheduler:
+    value: true
+  warmup_epochs:
+    value: 10
+  scheduler_patience:
+    value: 10
+  early_stop_patience:
+    value: 20
+  wandb_group_strategy:
+    value: ablation
+  wandb_tags_auto:
+    value: true
+
+command:
+  - ${env}
+  - python
+  - ${program}
+  - ${args}
