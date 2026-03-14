@@ -1,0 +1,432 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{2.5 LLM Inference 实战详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{LLM 推理的基本流程}
+
+\subsection{自回归生成}
+
+LLM 生成文本是\textbf{逐 token 生成}的：
+
+\begin{lstlisting}[language={}]
+输入: "今天天气"
+Step 1: "今天天气" -> 预测下一个 token -> "真"
+Step 2: "今天天气真" -> 预测下一个 token -> "好"
+Step 3: "今天天气真好" -> 预测下一个 token -> "！"
+Step 4: "今天天气真好！" -> 预测下一个 token -> <eos>（结束）
+\end{lstlisting}
+
+\subsection{两个阶段}
+
+\begin{lstlisting}[language={}]
++-----------------------------------------------------+
+| Prefill 阶段（预填充）                                 |
+| - 一次性处理所有输入 token                              |
+| - 计算所有 token 的 KV Cache                           |
+| - 计算密集型（compute-bound）                          |
+| - 可以高度并行                                         |
++-----------------------------------------------------+
+                          |
++-----------------------------------------------------+
+| Decode 阶段（解码）                                    |
+| - 每次只生成一个 token                                 |
+| - 利用 KV Cache，只计算新 token 的注意力                |
+| - 访存密集型（memory-bound）                           |
+| - 无法并行（自回归依赖）                                |
++-----------------------------------------------------+
+\end{lstlisting}
+
+\subsection{关键性能指标}
+
+\begin{tabular}{lll}
+\toprule
+\textbf{指标} & \textbf{含义} & \textbf{典型值} \\
+\midrule
+\textbf{TTFT} & Time To First Token，首 token 延迟 & 100ms -- 2s \\
+\textbf{TPS} & Tokens Per Second，生成速度 & 30--100 tok/s \\
+\textbf{Throughput} & 吞吐量（并发请求总 token/s） & 取决于 batch size \\
+\textbf{Latency} & 端到端延迟 & TTFT + 生成 token 数 / TPS \\
+\bottomrule
+\end{tabular}
+
+\section{解码策略（Decoding Strategies）}
+
+\subsection{模型输出：Logits}
+
+模型每一步输出的是词表上的\textbf{未归一化分数（logits）}：
+
+\begin{lstlisting}
+# logits: (batch_size, vocab_size)
+# 例如 vocab_size = 32000
+logits = model(input_ids)[:, -1, :]  # 取最后一个位置的 logits
+\end{lstlisting}
+
+如何从 logits 选择下一个 token？这就是解码策略。
+
+\subsection{Greedy Search（贪心搜索）}
+
+每步选概率最高的 token：
+
+\begin{lstlisting}
+def greedy_decode(logits):
+    return torch.argmax(logits, dim=-1)
+\end{lstlisting}
+
+\begin{tabular}{ll}
+\toprule
+\textbf{优点} & \textbf{缺点} \\
+\midrule
+简单快速 & 生成文本重复、单调 \\
+确定性输出 & 可能陷入局部最优 \\
+\bottomrule
+\end{tabular}
+
+\subsection{Beam Search（束搜索）}
+
+同时维护 $B$ 个候选序列（beam），每步扩展所有候选，保留总概率最高的 $B$ 个：
+
+\begin{lstlisting}
+def beam_search(model, input_ids, beam_width=5, max_len=100):
+    # 初始化 B 个 beam
+    beams = [(input_ids, 0.0)]  # (序列, 累积 log 概率)
+
+    for step in range(max_len):
+        all_candidates = []
+        for seq, score in beams:
+            logits = model(seq)[:, -1, :]
+            log_probs = torch.log_softmax(logits, dim=-1)
+
+            # 取 Top-B 个候选
+            top_log_probs, top_ids = log_probs.topk(beam_width)
+
+            for i in range(beam_width):
+                new_seq = torch.cat([seq, top_ids[:, i:i+1]], dim=-1)
+                new_score = score + top_log_probs[0, i].item()
+                all_candidates.append((new_seq, new_score))
+
+        # 保留总分最高的 B 个
+        beams = sorted(all_candidates, key=lambda x: x[1], reverse=True)[:beam_width]
+
+    return beams[0][0]  # 返回最佳序列
+\end{lstlisting}
+
+\begin{tabular}{ll}
+\toprule
+\textbf{优点} & \textbf{缺点} \\
+\midrule
+比贪心更优 & 计算量大（B 倍） \\
+适合翻译等任务 & 生成文本仍可能缺乏多样性 \\
+\bottomrule
+\end{tabular}
+
+\subsection{Temperature Sampling（温度采样）}
+
+用温度参数 $T$ 调节概率分布的"锐度"：
+
+\[
+P(x_i) = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}
+\]
+
+\begin{lstlisting}
+def temperature_sample(logits, temperature=1.0):
+    logits = logits / temperature
+    probs = torch.softmax(logits, dim=-1)
+    return torch.multinomial(probs, num_samples=1)
+\end{lstlisting}
+
+\begin{tabular}{ll}
+\toprule
+\textbf{温度} & \textbf{效果} \\
+\midrule
+$T \to 0$ & 趋近贪心（确定性） \\
+$T = 1$ & 原始分布 \\
+$T > 1$ & 更随机、更多样 \\
+$T < 1$ & 更集中、更保守 \\
+\bottomrule
+\end{tabular}
+
+\subsection{Top-K Sampling}
+
+只从概率最高的 $K$ 个 token 中采样：
+
+\begin{lstlisting}
+def top_k_sample(logits, k=50, temperature=1.0):
+    logits = logits / temperature
+
+    # 只保留 Top-K
+    top_k_logits, top_k_indices = logits.topk(k)
+
+    # 在 Top-K 中采样
+    probs = torch.softmax(top_k_logits, dim=-1)
+    sampled_index = torch.multinomial(probs, num_samples=1)
+
+    return top_k_indices.gather(-1, sampled_index)
+\end{lstlisting}
+
+问题：$K$ 是固定的，但不同上下文下合理的候选数量不同。
+
+\subsection{Top-P Sampling（Nucleus Sampling）}
+
+动态选择最小的 token 集合，使其累积概率 $\geq p$：
+
+\begin{lstlisting}
+def top_p_sample(logits, p=0.9, temperature=1.0):
+    logits = logits / temperature
+    probs = torch.softmax(logits, dim=-1)
+
+    # 按概率降序排列
+    sorted_probs, sorted_indices = probs.sort(descending=True)
+
+    # 计算累积概率
+    cumulative_probs = sorted_probs.cumsum(dim=-1)
+
+    # 找到累积概率超过 p 的位置，将之后的概率置零
+    mask = cumulative_probs - sorted_probs > p
+    sorted_probs[mask] = 0.0
+
+    # 重新归一化
+    sorted_probs /= sorted_probs.sum()
+
+    # 采样
+    sampled_index = torch.multinomial(sorted_probs, num_samples=1)
+    return sorted_indices.gather(-1, sampled_index)
+\end{lstlisting}
+
+\textbf{Top-P 的优势}：自适应候选集大小
+\begin{itemize}
+  \item 分布集中时（模型很确定）$\to$ 候选少
+  \item 分布分散时（模型不确定）$\to$ 候选多
+\end{itemize}
+
+\subsection{典型配置}
+
+\begin{tabular}{llll}
+\toprule
+\textbf{场景} & \textbf{Temperature} & \textbf{Top-P} & \textbf{Top-K} \\
+\midrule
+代码生成 & 0.0--0.2 & -- & -- \\
+对话 & 0.7--0.9 & 0.9 & -- \\
+创意写作 & 0.9--1.2 & 0.95 & -- \\
+翻译 & 0.0 (greedy) & -- & -- \\
+\bottomrule
+\end{tabular}
+
+\subsection{Repetition Penalty（重复惩罚）}
+
+降低已出现 token 的概率，避免重复：
+
+\begin{lstlisting}
+def apply_repetition_penalty(logits, generated_ids, penalty=1.2):
+    for token_id in set(generated_ids):
+        if logits[0, token_id] > 0:
+            logits[0, token_id] /= penalty
+        else:
+            logits[0, token_id] *= penalty
+    return logits
+\end{lstlisting}
+
+\section{完整推理脚本}
+
+\begin{lstlisting}
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+def generate(
+    model,
+    tokenizer,
+    prompt,
+    max_new_tokens=256,
+    temperature=0.7,
+    top_p=0.9,
+    repetition_penalty=1.1,
+):
+    # 编码输入
+    input_ids = tokenizer.encode(prompt, return_tensors="pt").to(model.device)
+
+    # 逐 token 生成
+    generated = input_ids
+    past_key_values = None  # KV Cache
+
+    for _ in range(max_new_tokens):
+        with torch.no_grad():
+            if past_key_values is None:
+                # Prefill: 处理所有输入
+                outputs = model(generated, use_cache=True)
+            else:
+                # Decode: 只处理最后一个 token
+                outputs = model(
+                    generated[:, -1:],
+                    past_key_values=past_key_values,
+                    use_cache=True
+                )
+
+            past_key_values = outputs.past_key_values
+            logits = outputs.logits[:, -1, :]  # 最后一个位置的 logits
+
+        # 重复惩罚
+        logits = apply_repetition_penalty(logits, generated[0].tolist(), repetition_penalty)
+
+        # Top-P 采样
+        next_token = top_p_sample(logits, p=top_p, temperature=temperature)
+
+        # 拼接
+        generated = torch.cat([generated, next_token], dim=-1)
+
+        # 检查是否生成了结束符
+        if next_token.item() == tokenizer.eos_token_id:
+            break
+
+    # 解码输出
+    output_text = tokenizer.decode(generated[0], skip_special_tokens=True)
+    return output_text
+
+# 使用
+model = AutoModelForCausalLM.from_pretrained(
+    "meta-llama/Llama-2-7b-chat-hf",
+    torch_dtype=torch.float16,
+    device_map="auto"
+)
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b-chat-hf")
+
+result = generate(model, tokenizer, "What is machine learning?")
+print(result)
+\end{lstlisting}
+
+\section{推理优化技术}
+
+\subsection{KV Cache（已在 Attention 章节详述）}
+
+避免重复计算历史 token 的 K 和 V。
+
+\subsection{Continuous Batching（连续批处理）}
+
+传统 batching：等所有请求都生成完才返回（短请求等长请求）。
+
+Continuous batching：请求完成后立即返回，空出的位置立即填入新请求。
+
+\begin{lstlisting}[language={}]
+传统:     [req1############]  [req2####]  [req3##########]
+          <-- 等最长的完成才返回 -->
+
+连续:     [req1############]
+          [req2####]-> 完成，立即返回，插入 req4
+          [req3##########]
+          [req4######]-> ...
+\end{lstlisting}
+
+\subsection{PagedAttention（vLLM）}
+
+将 KV Cache 按"页"管理（类似操作系统的虚拟内存），避免显存碎片化。
+
+\subsection{Speculative Decoding（投机解码）}
+
+用小模型快速生成多个候选 token，大模型一次性验证：
+
+\begin{lstlisting}[language={}]
+小模型（快）: 生成 [t1, t2, t3, t4, t5]
+大模型（慢）: 一次性验证 -> 接受 [t1, t2, t3]，拒绝 t4
+结果: 一次大模型前向传播生成了 3 个 token（而不是 1 个）
+\end{lstlisting}
+
+\subsection{量化推理}
+
+\begin{tabular}{llll}
+\toprule
+\textbf{精度} & \textbf{显存} & \textbf{速度} & \textbf{质量} \\
+\midrule
+FP16 & 基准 & 基准 & 最好 \\
+INT8 & \textasciitilde 50\% & 更快 & 几乎无损 \\
+INT4 & \textasciitilde 25\% & 更快 & 轻微损失 \\
+GPTQ/AWQ & \textasciitilde 25\% & 快 & 较好 \\
+GGUF (llama.cpp) & 灵活 & CPU 可用 & 取决于量化位数 \\
+\bottomrule
+\end{tabular}
+
+\section{主流推理框架}
+
+\begin{tabular}{lll}
+\toprule
+\textbf{框架} & \textbf{特点} & \textbf{适用场景} \\
+\midrule
+\textbf{vLLM} & PagedAttention, 高吞吐 & 生产部署 \\
+\textbf{SGLang} & 结构化生成, RadixAttention & 复杂推理流程 \\
+\textbf{TensorRT-LLM} & NVIDIA 优化, 极致性能 & NVIDIA GPU 部署 \\
+\textbf{llama.cpp} & CPU/GPU 混合, GGUF 格式 & 本地/边缘部署 \\
+\textbf{Ollama} & 简单易用, 基于 llama.cpp & 个人使用 \\
+HuggingFace TGI & 易集成, Docker 部署 & 快速原型 \\
+\bottomrule
+\end{tabular}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{LLM 推理的两个阶段是什么？} \\
+    $\to$ Prefill（计算密集，处理输入）和 Decode（访存密集，逐 token 生成）
+
+  \item \textbf{Temperature 的作用？} \\
+    $\to$ 控制输出的随机性，低温更确定，高温更多样
+
+  \item \textbf{Top-K 和 Top-P 的区别？} \\
+    $\to$ Top-K 固定候选数量，Top-P 动态调整（按累积概率）
+
+  \item \textbf{KV Cache 的作用和代价？} \\
+    $\to$ 避免重复计算，但显存随序列长度线性增长
+
+  \item \textbf{vLLM 的核心优化是什么？} \\
+    $\to$ PagedAttention + Continuous Batching
+
+  \item \textbf{Speculative Decoding 的原理？} \\
+    $\to$ 小模型快速生成候选，大模型并行验证
+\end{enumerate}
+\end{interviewbox}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 从零实现一个完整的 LLM 推理脚本（含 KV Cache）
+  \item 实现 Greedy、Top-K、Top-P 三种解码策略，对比生成效果
+  \item 用 vLLM 部署一个模型，测试吞吐量
+  \item 用 llama.cpp 在 CPU 上运行一个量化模型
+  \item 实现 Repetition Penalty，观察对生成质量的影响
+  \item 对比不同 Temperature 下的生成结果
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

@@ -1,0 +1,322 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{2.2 LoRA 参数高效微调详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{为什么需要参数高效微调？}
+
+\subsection{全量微调的问题}
+
+微调一个 7B 模型：
+\begin{itemize}
+  \item 模型参数：7B $\times$ 2 bytes (fp16) = \textbf{14 GB}
+  \item 梯度：\textbf{14 GB}
+  \item 优化器状态（AdamW）：\textbf{56 GB}（m + v + master weights）
+  \item 总计：\textbf{\textasciitilde 84 GB}（还没算激活值）
+\end{itemize}
+
+每个下游任务都全量微调一份 $\to$ 存储和计算成本极高。
+
+\subsection{参数高效微调（PEFT）的思路}
+
+只训练\textbf{极少量参数}（通常 $< 1\%$ 的原始参数），冻结其余参数。
+
+\section{LoRA 核心原理}
+
+\subsection{低秩假设}
+
+\textbf{论文}：\emph{LoRA: Low-Rank Adaptation of Large Language Models} (Hu et al., 2021)
+
+核心假设：\textbf{模型微调时的权重变化矩阵 $\Delta W$ 是低秩的}。
+
+即：虽然 $W \in \mathbb{R}^{d \times d}$ 很大，但微调只需要在一个低维子空间中调整。
+
+\subsection{公式}
+
+原始线性层：$h = Wx$
+
+LoRA 改造后：$h = Wx + \Delta Wx = Wx + BAx$
+
+其中：
+\begin{itemize}
+  \item $W \in \mathbb{R}^{d_{out} \times d_{in}}$：原始权重（\textbf{冻结}）
+  \item $B \in \mathbb{R}^{d_{out} \times r}$：低秩矩阵
+  \item $A \in \mathbb{R}^{r \times d_{in}}$：低秩矩阵
+  \item $r \ll \min(d_{in}, d_{out})$：秩（通常 4, 8, 16, 32, 64）
+\end{itemize}
+
+\begin{lstlisting}[language={}]
+原始参数量: d_out × d_in
+LoRA 参数量: d_out × r + r × d_in = r × (d_out + d_in)
+
+例如 d_out = d_in = 4096, r = 16:
+原始: 4096 × 4096 = 16,777,216 (16M)
+LoRA: 16 × (4096 + 4096) = 131,072 (131K)
+压缩比: 128x
+\end{lstlisting}
+
+\subsection{初始化}
+
+\begin{itemize}
+  \item $A$：用高斯随机初始化
+  \item $B$：初始化为\textbf{零矩阵}
+\end{itemize}
+
+这样训练开始时 $\Delta W = BA = 0$，模型行为与原始模型完全一致。
+
+\subsection{缩放因子}
+
+\[
+h = Wx + \frac{\alpha}{r} BAx
+\]
+
+$\alpha$ 是一个常数（通常等于 $r$ 或 $2r$），用于控制 LoRA 更新的幅度。
+
+当 $\alpha = r$ 时，缩放因子为 1，LoRA 更新不被额外缩放。
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+class LoRALinear(nn.Module):
+    def __init__(self, original_linear, r=16, alpha=16):
+        super().__init__()
+        self.original = original_linear
+        self.original.weight.requires_grad_(False)  # 冻结原始权重
+
+        d_in = original_linear.in_features
+        d_out = original_linear.out_features
+
+        self.A = nn.Parameter(torch.randn(r, d_in) * 0.01)
+        self.B = nn.Parameter(torch.zeros(d_out, r))
+        self.scaling = alpha / r
+
+    def forward(self, x):
+        # 原始输出 + LoRA 增量
+        return self.original(x) + (x @ self.A.T @ self.B.T) * self.scaling
+\end{lstlisting}
+
+\section{LoRA 的实际应用}
+
+\subsection{应用到哪些层？}
+
+通常应用到 Attention 层的投影矩阵：
+
+\begin{tabular}{lll}
+\toprule
+\textbf{目标层} & \textbf{说明} & \textbf{常见选择} \\
+\midrule
+$W_Q$ & Query 投影 & 常用 \\
+$W_K$ & Key 投影 & 有时用 \\
+$W_V$ & Value 投影 & 常用 \\
+$W_O$ & Output 投影 & 常用 \\
+$W_{up}$ & FFN 上投影 & 有时用 \\
+$W_{down}$ & FFN 下投影 & 有时用 \\
+$W_{gate}$ & FFN 门控投影 & 有时用 \\
+\bottomrule
+\end{tabular}
+
+\vspace{1em}
+经验法则：
+\begin{itemize}
+  \item 最少：只对 $W_Q, W_V$ 加 LoRA
+  \item 推荐：对所有 Attention 投影加 LoRA
+  \item 最多：对所有线性层加 LoRA
+\end{itemize}
+
+\subsection{使用 PEFT 库}
+
+\begin{lstlisting}
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM
+
+# 加载基础模型
+model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-2-7b")
+
+# 配置 LoRA
+lora_config = LoraConfig(
+    r=16,                          # 秩
+    lora_alpha=32,                 # 缩放因子
+    target_modules=[               # 应用 LoRA 的层
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj"
+    ],
+    lora_dropout=0.05,
+    bias="none",
+    task_type="CAUSAL_LM"
+)
+
+# 应用 LoRA
+model = get_peft_model(model, lora_config)
+model.print_trainable_parameters()
+# trainable params: 83,886,080 || all params: 6,821,474,304 || trainable%: 1.23%
+\end{lstlisting}
+
+\subsection{合并权重（推理优化）}
+
+训练完成后，可以将 LoRA 权重合并回原始权重，\textbf{推理时零额外开销}：
+
+\begin{lstlisting}
+# 合并: W_new = W + (alpha/r) * B @ A
+model = model.merge_and_unload()
+
+# 现在 model 就是一个普通模型，没有 LoRA 结构
+# 推理速度与原始模型完全相同
+\end{lstlisting}
+
+\section{LoRA 的变体}
+
+\subsection{QLoRA（Quantized LoRA）}
+
+\textbf{论文}：\emph{QLoRA: Efficient Finetuning of Quantized Language Models} (Dettmers et al., 2023)
+
+核心思想：\textbf{基础模型用 4-bit 量化，LoRA 部分用 fp16/bf16}。
+
+\begin{lstlisting}[language={}]
+标准 LoRA:  基础模型 fp16 (14GB) + LoRA fp16 (几十MB)
+QLoRA:     基础模型 4-bit (3.5GB) + LoRA fp16 (几十MB)
+\end{lstlisting}
+
+关键技术：
+\begin{itemize}
+  \item \textbf{NF4（4-bit NormalFloat）}：专为正态分布权重设计的量化格式
+  \item \textbf{双重量化}：对量化常数再量化，进一步节省显存
+  \item \textbf{分页优化器}：利用 CPU 内存处理显存峰值
+\end{itemize}
+
+效果：\textbf{单张 24GB 显卡（如 RTX 4090）即可微调 65B 模型}。
+
+\begin{lstlisting}
+from transformers import BitsAndBytesConfig
+
+bnb_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.bfloat16,
+    bnb_4bit_use_double_quant=True,
+)
+
+model = AutoModelForCausalLM.from_pretrained(
+    "meta-llama/Llama-2-70b",
+    quantization_config=bnb_config,
+)
+# 然后正常应用 LoRA
+\end{lstlisting}
+
+\subsection{DoRA（Weight-Decomposed Low-Rank Adaptation）}
+
+将权重分解为\textbf{方向}和\textbf{幅度}两个分量，分别用 LoRA 调整：
+
+\[
+W' = m \cdot \frac{W + BA}{\|W + BA\|_c}
+\]
+
+其中 $m$ 是可学习的幅度向量。效果通常优于标准 LoRA。
+
+\subsection{LoRA+}
+
+对 A 和 B 使用不同的学习率（B 的学习率更大），理论上更优。
+
+\subsection{rsLoRA（Rank-Stabilized LoRA）}
+
+将缩放因子从 $\alpha/r$ 改为 $\alpha/\sqrt{r}$，在大秩时更稳定。
+
+\section{LoRA 的超参数选择}
+
+\begin{tabular}{lll}
+\toprule
+\textbf{超参数} & \textbf{推荐范围} & \textbf{说明} \\
+\midrule
+$r$（秩） & 8--64 & 任务越复杂，秩越大 \\
+$\alpha$ & $r$ 或 $2r$ & 通常设为 $r$ 的 1--2 倍 \\
+target\_modules & 所有 Attention 投影 & 至少包含 Q, V \\
+dropout & 0.0--0.1 & 数据少时适当增大 \\
+学习率 & 1e-4 \textasciitilde{} 3e-4 & 比全量微调大 \textasciitilde 10x \\
+\bottomrule
+\end{tabular}
+
+\section{LoRA vs 全量微调}
+
+\begin{tabular}{lll}
+\toprule
+\textbf{特性} & \textbf{全量微调} & \textbf{LoRA} \\
+\midrule
+可训练参数 & 100\% & \textasciitilde 1\% \\
+显存需求 & 极高 & 低（配合 QLoRA 更低） \\
+训练速度 & 慢 & 快 \\
+效果 & 最好 & 接近全量微调（\textasciitilde 95--99\%） \\
+多任务部署 & 每个任务一份完整模型 & 共享基础模型 + 多个小 LoRA \\
+推理开销 & 无 & 合并后无 \\
+\bottomrule
+\end{tabular}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{LoRA 的核心假设是什么？} \\
+    $\to$ 微调时的权重变化矩阵是低秩的
+
+  \item \textbf{LoRA 的参数量是多少？} \\
+    $\to$ $r \times (d_{in} + d_{out})$，远小于原始 $d_{in} \times d_{out}$
+
+  \item \textbf{为什么 B 初始化为零？} \\
+    $\to$ 保证训练开始时 $\Delta W = 0$，模型行为不变
+
+  \item \textbf{QLoRA 是什么？能节省多少显存？} \\
+    $\to$ 基础模型 4-bit 量化 + LoRA fp16，显存降低 \textasciitilde 4x
+
+  \item \textbf{LoRA 训练完后推理有额外开销吗？} \\
+    $\to$ 没有，可以合并回原始权重
+
+  \item \textbf{LoRA 的秩 r 怎么选？} \\
+    $\to$ 通常 8--64，任务越复杂越大，但收益递减
+\end{enumerate}
+\end{interviewbox}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 用 PEFT 库对 LLaMA-2-7B 做 LoRA 微调（用 Alpaca 数据集）
+  \item 对比不同秩（r=4, 16, 64）的效果
+  \item 实现 LoRA 的权重合并，验证合并前后输出一致
+  \item 用 QLoRA 在单卡上微调一个大模型
+  \item 从零实现 LoRALinear 类，替换模型中的线性层
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

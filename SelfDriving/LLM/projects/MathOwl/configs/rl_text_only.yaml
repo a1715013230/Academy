@@ -1,0 +1,10 @@
+# QuantOwl text-only RL config template
+
+stage: rl_text_only
+project_name: QuantOwl
+tool_access: false
+primary_objective: final_correctness
+regularizers:
+  - reward_hacking_penalty
+notes:
+  - This baseline exists to prove that not all RL gains come from tool access.

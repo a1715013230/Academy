@@ -1,0 +1,388 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\input{../../preamble.tex}
+
+\title{AgentOwl 面试深度技术讲解\\多步工具调用：SFT $\rightarrow$ GRPO $\rightarrow$ DPO(消融) $\rightarrow$ Flywheel}
+\author{}
+\date{2026-02}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\section{阅读说明}
+\begin{keypoint}[怎么用这份文档]
+每个 Topic 按“直觉解释 $\rightarrow$ 关键公式 $\rightarrow$ 实现细节 $\rightarrow$ 面试问答 $\rightarrow$ 追问与坑点”组织。
+面试时先讲结论，再补公式和工程细节。
+\end{keypoint}
+
+\begin{keypoint}[面试时间分配]
+\textbf{必讲核心}：Topic 2 数据工程 + Topic 4 GRPO + Topic 5 奖励设计 + Topic 7 飞轮。\\
+\textbf{重要补充}：Topic 3 SFT + Topic 8 评估与错误分析 + Topic 9 部署与量化。\\
+\textbf{追问再讲}：Topic 0 预训练基础 + Topic 1 LoRA + Topic 10 分布式 + Topic 11 工具调用协议。
+\end{keypoint}
+
+% ============================================================
+\section{Topic 0：预训练基础（高频必问）}
+\begin{interviewbox}[基础 Q\&A（10 题）]
+\textbf{Q1: 预训练和后训练的核心区别？}\\
+A: 预训练决定通用能力上限，后训练决定任务对齐与可控性。AgentOwl 只做后训练，因为工具调用属于行为对齐问题。\\
+\textbf{Q2: 为什么 7B 能做工具调用？}\\
+A: xLAM-1B 已超 GPT-3.5，说明数据与训练方法比参数量更关键。7B 具备更稳的表达能力且单卡可迭代，性价比高。\\
+\textbf{Q3: KV Cache 为什么关键？}\\
+A: KV Cache 能减少重复计算，显著降低解码成本。多轮工具调用场景里吞吐提升尤为明显。\\
+\textbf{Q4: Attention 复杂度？}\\
+A: 注意力主开销是 $O(n^2 d)$，长度翻倍成本约 4x。工具调用会引入长上下文，更需要控制输入长度。\\
+\textbf{Q5: MQA/GQA 为何加速？}\\
+A: MQA/GQA 通过减少 KV 头降低缓存占用。推理显存更小，吞吐更高，适合多轮对话。\\
+\textbf{Q6: RoPE 的直觉？}\\
+A: RoPE 通过对 Q/K 做旋转编码相对位置。相比绝对位置嵌入，对长序列更稳定。\\
+\textbf{Q7: FlashAttention 优化？}\\
+A: FlashAttention 减少 HBM 读写，提升吞吐并节省显存。对长上下文与多工具场景尤为关键。\\
+\textbf{Q8: Tokenizer 一致性重要吗？}\\
+A: 训练/推理不一致会导致 tool\_calls 格式漂移。工具调用场景容错低，必须严格一致。\\
+\textbf{Q9: Scaling law 的一句话结论？}\\
+A: Chinchilla 给出最佳数据-参数比例，但工程上也要看训练预算与数据质量。工具调用更依赖高质量轨迹。\\
+\textbf{Q10: 若预算翻 10 倍会怎么用？}\\
+A: 优先扩数据与评测覆盖，提升轨迹质量与多样性。其次扩大模型或加大 GRPO 采样，稳定性会更好。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 1：LoRA 深入}
+\subsection{核心公式}
+\[
+\Delta W = BA,\quad W' = W + \frac{\alpha}{r}BA
+\]
+
+\begin{interviewbox}[LoRA Q\&A（9 题）]
+\textbf{Q1: LoRA 的数学直觉？}\\
+A: 低秩近似用 $BA$ 逼近权重更新，显著减少可训练参数。这样既节省显存，又能保持性能。\\
+\textbf{Q2: 为什么 SFT 用 r=64？}\\
+A: 工具调用协议复杂，需更大容量学稳定格式。r=64 有助于减少 JSON 漂移。\\
+\textbf{Q3: 为什么 GRPO 用 r=16？}\\
+A: RL 更新幅度小，稳定优先，r=16 足够表达改动。还能减少 rollout 显存压力。\\
+\textbf{Q4: alpha/r 怎么理解？}\\
+A: 相当于更新幅度缩放，过大会震荡，过小学习慢。经验上与学习率一起调。\\
+\textbf{Q5: LoRA vs QLoRA？}\\
+A: QLoRA 量化基座权重更省显存，但训练更敏感。我们训练用 LoRA，部署再量化。\\
+\textbf{Q6: 为什么 lora\_target=all？}\\
+A: 工具调用不仅依赖注意力层，还依赖 MLP 逻辑。覆盖所有线性层能提升参数正确率。\\
+\textbf{Q7: 合并后效果变差？}\\
+A: 先对齐模板与采样参数，排除“伪回归”。再检查精度路径与权重合并流程。\\
+\textbf{Q8: 训练不稳定怎么排查？}\\
+A: 降 LR、开启梯度裁剪、排查异常样本。工具调用任务对格式异常很敏感。\\
+\textbf{Q9: 多 LoRA 能否共存？}\\
+A: 可以做动态加载，但单任务部署合并更稳、更省工程成本。多 LoRA 叠加会引入路由复杂度，除非需要多任务切换。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 2：数据工程（核心）}
+\subsection{数据来源与动机}
+Glaive 为主（函数调用质量高），ToolBench 提供多步链，AgentInstruct 提供多样性。
+
+\subsection{质量过滤}
+无效 JSON、缺 required 参数、工具名不在白名单、无工具结果。
+
+\subsection{样本格式（多轮 messages）}
+\begin{lstlisting}[language=Python]
+{
+  "messages": [
+    {"role": "system", "content": "You can call tools via JSON schema."},
+    {"role": "user", "content": "Compute 12*17 and then search the related paper."},
+    {"role": "assistant", "tool_calls": [{"id":"c1","type":"function",
+      "function":{"name":"calculator","arguments":"{\"expression\":\"12*17\"}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "{\"result\":204}"},
+    {"role": "assistant", "tool_calls": [{"id":"c2","type":"function",
+      "function":{"name":"search_paper","arguments":"{\"query\":\"204 dataset\"}"}}]},
+    {"role": "tool", "tool_call_id": "c2", "content": "{\"title\":\"...\"}"},
+    {"role": "assistant", "content": "Final answer ..."}
+  ]
+}
+\end{lstlisting}
+
+\subsection{负样本设计}
+加入“无需调用工具”的样本，防止过度调用。
+
+\subsection{多步链 vs 单步样本}
+多步链强调“前一步输出作为后一步输入”的依赖关系，错误会级联；单步样本用于稳定工具选择与参数格式。
+
+\begin{interviewbox}[数据 Q\&A（6 题）]
+\textbf{Q1: 为什么 Glaive 为主？}\\
+A: Glaive 质量稳定、格式规范，是学习协议的最佳起点。它能提供高信噪比的 tool\_calls 样本。\\
+\textbf{Q2: 为什么加负样本？}\\
+A: 负样本能抑制无意义调用，避免“见问题就调工具”。它也能提升任务完成率的判断准确性。\\
+\textbf{Q3: 多步链样本怎么构造？}\\
+A: 用 ToolBench 多步轨迹并统一 schema。多步链强调依赖关系，需保证工具返回格式一致。\\
+\textbf{Q4: 混合比例怎么定？}\\
+A: Glaive 70\% 保证格式稳定，ToolBench 20\% 提供多步链，AgentInstruct 10\% 补多样性。先稳再难更利于训练稳定。\\
+\textbf{Q5: 如何避免数据泄露？}\\
+A: held-out 测试集不参与训练，并与 BFCL 分开。飞轮回流也不进入评测集。\\
+\textbf{Q6: HF ID 分别是什么？}\\
+A: glaiveai/glaive-function-calling-v2, ToolBench/ToolBench, THUDM/AgentInstruct（AgentTuning）。写在文档里方便复现。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 3：SFT 训练（冷启动）}
+\subsection{目标函数}
+\[
+\mathcal{L}_{SFT}=-\sum_{t\in\mathcal{Y}_{out}}\log p_\theta(y_t|x,y_{<t})
+\]
+
+\begin{interviewbox}[SFT Q\&A（8 题）]
+\textbf{Q1: 为什么必须先做 SFT？}\\
+A: 不做 SFT 输出格式乱，GRPO 学不到奖励。SFT 先建立 JSON 协议与工具调用格式的稳定先验。\\
+\textbf{Q2: 为什么用 Function Calling 格式？}\\
+A: Function Calling 结构化、易解析，评测更可靠。奖励可定义且更稳定。\\
+\textbf{Q3: LLaMA-Factory 配置关键点？}\\
+A: r=64, alpha=128, cutoff\_len=4096 属于稳定区间。再配合合适的 batch 与累积步数保证收敛。\\
+\textbf{Q4: 聊天模板对齐的坑？}\\
+A: tool\_calls special token 不一致会导致解析失败。工具调用任务对模板更敏感，必须严格对齐。\\
+\textbf{Q5: NaN loss 怎么排查？}\\
+A: 先检查异常样本与学习率，再启用梯度裁剪。工具调用样本里格式异常最常见。\\
+\textbf{Q6: 如何判断过拟合？}\\
+A: 训练 loss 下降但工具选择准确率停滞或下降。说明模型学会格式但决策没提升。\\
+\textbf{Q7: 输出 JSON 被截断怎么办？}\\
+A: 提高 max\_new\_tokens 并过滤过长样本。必要时收紧模板减少输出长度。\\
+\textbf{Q8: 为什么不用 ReAct？}\\
+A: ReAct 难以结构化评测，不利于奖励函数设计。Function Calling 更可控、可复现。
+\end{interviewbox}
+
+\begin{interviewbox}[面试高频：为什么 SFT rank=64？]
+工具调用协议比数学 CoT 更复杂，r=64 提供更大适配容量，更容易稳定学到 JSON 结构与参数格式。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 4：GRPO / RLVR（核心）}
+\subsection{目标函数（共享）}
+\[
+L_{clip}=\mathbb{E}[\min(r_t\hat{A}_t,\mathrm{clip}(r_t,1-\epsilon,1+\epsilon)\hat{A}_t)]
+\]
+\[
+L = L_{clip} - \beta\,KL(\pi_\theta\|\pi_{ref})
+\]
+
+\subsection{奖励设计（Agent 特有）}
+三分量：tool\_select / param\_correct / task\_complete。
+
+\subsection{涌现行为描述}
+\begin{itemize}[leftmargin=1.5em]
+  \item 早期：随机或过度调用工具，常见无意义链路。
+  \item 中期：工具选择逐步正确，但参数格式或类型仍错误。
+  \item 后期：工具选择与参数同时稳定，任务完成率显著提升。
+\end{itemize}
+
+\begin{interviewbox}[GRPO Q\&A（10 题）]
+\textbf{Q1: GRPO vs PPO？}\\
+A: GRPO 无 critic，工程更简洁且显存更省。代价是优势估计方差更大。\\
+\textbf{Q2: 为什么 Agent 适合 GRPO？}\\
+A: 工具调用结果可验证，奖励更可靠。在线采样也更贴近真实分布。\\
+\textbf{Q3: group size 为什么 8？}\\
+A: 8 是稳定性与成本的折中。4 太噪，16 太贵。\\
+\textbf{Q4: 多步链奖励怎么算？}\\
+A: 只看最终任务完成，避免中间步骤投机。必要时对多余调用加轻惩罚。\\
+\textbf{Q5: 工具幻觉怎么防？}\\
+A: 白名单校验 + 负样本。再配合工具数上限可减少乱调用。\\
+\textbf{Q6: 权重 0.3/0.3/0.4 怎么定？}\\
+A: 完成率最重要，工具与参数次之。可通过消融微调权重。\\
+\textbf{Q7: KL beta 怎么调？}\\
+A: 过小漂移，过大停滞，常从 0.04 起调。观察 KL 与指标曲线联动。\\
+\textbf{Q8: reward hacking 怎么防？}\\
+A: 规则层+指标层+审计层三层防御。保证奖励与实际任务完成一致。\\
+\textbf{Q9: rollout 不一致怎么处理？}\\
+A: 统一模板与采样参数，减少后端差异。重点关注排序信号稳定性。\\
+\textbf{Q10: reward 有 bug 怎么办？}\\
+A: 小样本人工检查 + 子分数分布分析。先修再扩大训练。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 5：奖励设计}
+\begin{lstlisting}[language=Python]
+def tool_reward(pred_tool, pred_args, gt_tool, gt_args, task_ok):
+    tool_select = 1.0 if pred_tool == gt_tool else 0.0
+    param_correct = key_level_match(pred_args, gt_args)
+    task_complete = 1.0 if task_ok else 0.0
+    return 0.3*tool_select + 0.3*param_correct + 0.4*task_complete
+
+def key_level_match(pred_args, gt_args):
+    # required keys must exist; numeric values allow normalization
+    for k, v in gt_args.items():
+        if k not in pred_args:
+            return 0.0
+        if str(pred_args[k]) != str(v):
+            return 0.0
+    return 1.0
+\end{lstlisting}
+
+\begin{interviewbox}[奖励 Q\&A（7 题）]
+\textbf{Q1: 为什么正确性权重高？}\\
+A: 任务完成才是最终目标。工具与参数都是为完成率服务。\\
+\textbf{Q2: 参数正确怎么判？}\\
+A: key-level 匹配，必填键必须一致。数值允许归一化（如 1 与 1.0）。\\
+\textbf{Q3: 工具选错怎么办？}\\
+A: 直接给 0 分，逼模型学选择。否则会出现“参数对但工具错”的投机。\\
+\textbf{Q4: 多步链为何只看最终结果？}\\
+A: 中间步骤难标注且易投机。只看最终结果更稳定、成本更低。\\
+\textbf{Q5: 如何避免过度调用？}\\
+A: 负样本 + 多余调用惩罚。必要时加工具调用上限。\\
+\textbf{Q6: 你的改进点？}\\
+A: 参数归一化与部分分。能减少格式差异导致的误判。\\
+\textbf{Q7: 如何防 reward hacking？}\\
+A: 规则层+评测层+审计层。确保奖励和真实任务完成一致。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 6：DPO 消融}
+\begin{interviewbox}[DPO Q\&A（6 题）]
+\textbf{Q1: DPO 的定位？}\\
+A: 消融基线，不是主线。用于对比 GRPO 的价值。\\
+\textbf{Q2: 偏好对怎么构造？}\\
+A: 采样 N 次，分数最高为 chosen。最低或差距大的作为 rejected。\\
+\textbf{Q3: chosen/rejected gap 太小怎么办？}\\
+A: 设置阈值，只保留明显差异样本。必要时增加采样数。\\
+\textbf{Q4: Online DPO 了解吗？}\\
+A: 会刷新偏好对，但工程复杂度更高。适合数据陈旧问题严重的场景。\\
+\textbf{Q5: 为什么 GRPO 更适合？}\\
+A: 在线奖励信号更直接，且与最终完成率绑定。工具调用的可验证性更适合 GRPO。\\
+\textbf{Q6: DPO 失败常见原因？}\\
+A: 偏好对质量不足或分布过窄。会导致模型学不到有效决策边界。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 7：数据飞轮}
+\begin{interviewbox}[飞轮 Q\&A（7 题）]
+\textbf{Q1: 飞轮怎么做？}\\
+A: 回流高 reward 且接近正确的样本。保证信号强且不引入过多噪声。\\
+\textbf{Q2: 为什么只挑接近正确的样本？}\\
+A: 提供有效梯度信号。完全错误样本会拉低训练稳定性。\\
+\textbf{Q3: 飞轮与 GRPO 如何联动？}\\
+A: 回流样本作为下一轮 GRPO 高价值 prompts。能提升采样效率与收敛速度。\\
+\textbf{Q4: 混合比例怎么定？}\\
+A: 先 30\% 回流，观察漂移再调。若漂移明显则下调比例。\\
+\textbf{Q5: 早停条件？}\\
+A: 连续两轮提升 < 0.2\%。避免无效迭代浪费成本。\\
+\textbf{Q6: 飞轮失败原因？}\\
+A: 质量过滤不严导致噪声回流。还可能是比例过高引发分布漂移。\\
+\textbf{Q7: 如何防分布漂移？}\\
+A: 控制比例 + 评测监控。必要时回滚到上一轮数据。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 8：评估与错误分析}
+\begin{lstlisting}[language=Python]
+def classify_error(sample, pred):
+    if not pred.get("tool_calls"):
+        return "format_error"
+    if pred["tool"] != sample["gt_tool"]:
+        return "tool_error"
+    if key_level_match(pred["args"], sample["gt_args"]) < 1.0:
+        return "param_error"
+    if pred.get("chain_break"):
+        return "chain_break"
+    if pred.get("over_call"):
+        return "over_call"
+    return "correct"
+\end{lstlisting}
+
+\begin{interviewbox}[评估 Q\&A（6 题）]
+\textbf{Q1: BFCL 子任务有哪些？}\\
+A: simple / multiple / parallel / exec。覆盖从单步到并行工具调用的难度。\\
+\textbf{Q2: 为什么要 held-out 测试集？}\\
+A: 监控过拟合与泛化，避免飞轮引入评测泄露。固定测试集能提供稳定对比，便于回归分析。\\
+\textbf{Q3: 哪个指标最重要？}\\
+A: task\_complete 最重要，其次 tool\_select。参数正确性是完成率的前提。\\
+\textbf{Q4: 消融最关键对比？}\\
+A: SFT-only vs SFT+GRPO。能直接验证 RL 阶段价值。\\
+\textbf{Q5: 如何做分桶分析？}\\
+A: 按单步/多步/工具类型分桶。可定位瓶颈是选择还是参数。\\
+\textbf{Q6: 结果不如预期怎么办？}\\
+A: 复盘错误类型并回流样本。优先修复格式与工具选择错误。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 9：部署与量化}
+\begin{interviewbox}[部署 Q\&A（6 题）]
+\textbf{Q1: 为什么做量化？}\\
+A: 降显存、提吞吐，降低部署成本。工具调用场景对延迟敏感。\\
+\textbf{Q2: 为什么优先 AWQ？}\\
+A: AWQ 对关键权重保护更稳，服务端生态成熟。精度损失更可控。\\
+\textbf{Q3: 校准数据怎么选？}\\
+A: 选与评测分布一致的 128--512 条。分布不一致会导致精度崩。\\
+\textbf{Q4: 上线标准？}\\
+A: 指标不显著下降且吞吐提升。若 task\_complete 掉点则回退 bf16。\\
+\textbf{Q5: Speculative Decoding 了解吗？}\\
+A: draft+verify，加速解码。7B 本身较小，收益有限。\\
+\textbf{Q6: 回归验证怎么做？}\\
+A: 固定集对比指标并留失败样本。上线前必须可复现。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 10：分布式训练（追问补充）}
+\subsection{DP / TP / PP}
+DP 按数据切分，TP 按矩阵切分，PP 按层切分。
+
+\subsection{ZeRO}
+ZeRO-1 分片优化器，ZeRO-2 再分片梯度，ZeRO-3 再分片参数。
+
+\begin{interviewbox}[分布式 Q\&A（5 题）]
+\textbf{Q1: 为什么当前项目不用分布式？}\\
+A: 7B + LoRA 单卡可跑，迭代快、排障成本低。单卡试错速度快，更适合前期原型验证。\\
+\textbf{Q2: 什么时候要切 ZeRO-3？}\\
+A: 全参微调或长上下文导致显存瓶颈时。典型场景是 70B 以上或 32k 上下文，全参无法塞进显存。\\
+\textbf{Q3: DP vs TP 的取舍？}\\
+A: DP 简单、扩展性好；TP 适合大矩阵算子。TP 通信成本高，但对超大模型更可行。\\
+\textbf{Q4: 分布式的主要代价？}\\
+A: 通信与同步开销上升，工程复杂度更高。规模越大，调参与排障成本也会显著增加。\\
+\textbf{Q5: 如果扩到 70B，你会怎么做？}\\
+A: ZeRO-3 + 梯度检查点 + TP/PP 组合，并重新评估成本。优先保证吞吐与稳定，再决定是否扩工具数或上下文长度。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 11：工具调用格式与协议（Agent 特有）}
+\begin{interviewbox}[工具协议 Q\&A（5 题）]
+\textbf{Q1: Function Calling vs ReAct？}\\
+A: Function Calling 结构化、易评测，ReAct 难结构化。前者便于奖励设计与错误分类，适合可验证任务。\\
+\textbf{Q2: JSON schema 设计原则？}\\
+A: required 最小化、参数命名统一、类型明确。schema 越清晰，解析失败越少，跨工具复用也更好。\\
+\textbf{Q3: 工具数量上限？}\\
+A: 20--50 最合适，太多 7B 记不住。超过 50 往往出现工具混淆，param 错误率上升。\\
+\textbf{Q4: 多工具如何避免歧义？}\\
+A: 清晰描述与参数区分。必要时合并相似工具或加别名，减少歧义。\\
+\textbf{Q5: tool\_calls 解析失败怎么办？}\\
+A: 负样本强化 + 严格 schema 校验。再加 JSON 修复/重试策略，可显著降低失败率。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 12：Debug 故事（面试素材）}
+\begin{interviewbox}[故事 1：工具幻觉]
+现象：模型调用不存在的工具。\\
+排查过程：统计 tool\_name 分布并打印 top-20 高频工具名，发现 30\% 不在白名单。\\
+根因：缺少负样本与白名单约束。\\
+修复：加入负样本 + 工具白名单校验。\\
+教训：工具集合必须强约束，避免幻觉。
+\end{interviewbox}
+
+\begin{interviewbox}[故事 2：参数 JSON 解析失败]
+现象：工具名正确但参数 JSON 无法解析。\\
+排查过程：抽样失败样本，用 json.loads 统计错误类型，发现引号未转义与括号缺失占比最高。\\
+根因：SFT 样本格式不一致。\\
+修复：统一格式并加严格校验。\\
+教训：协议一致性比模型能力更关键。
+\end{interviewbox}
+
+\begin{interviewbox}[故事 3：多步链奖励不稳定]
+现象：reward 曲线波动大。\\
+排查过程：拆分三分量曲线，发现 param\_correct 波动大；再打印中间步骤输出，发现链路格式漂移。\\
+根因：多步链中间步骤难稳定标注。\\
+修复：只看最终结果 + 轻量惩罚。\\
+教训：奖励设计要以稳定为先。
+\end{interviewbox}
+
+% ============================================================
+\section{Topic 13：5 周执行路线 + 面试表达模板}
+Week 1 数据工程；Week 2 SFT；Week 3 GRPO；Week 4 DPO+飞轮；Week 5 评估+部署。
+
+\begin{keypoint}[面试表达模板]
+按“问题定义 $\rightarrow$ 方法选择 $\rightarrow$ 实现细节 $\rightarrow$ 评估证据 $\rightarrow$ 失败复盘 $\rightarrow$ 成本与改进”讲。
+\end{keypoint}
+
+\end{document}

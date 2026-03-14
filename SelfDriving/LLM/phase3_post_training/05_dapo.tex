@@ -1,0 +1,325 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{3.5 DAPO 分布式对齐偏好优化详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{DAPO 的背景}
+
+\subsection{GRPO 的局限}
+
+GRPO 虽然去掉了 Value Model，但仍存在一些问题：
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+问题 & 说明 \\
+\midrule
+\textbf{熵坍缩} & 策略快速收敛到少数回答模式 \\
+\textbf{探索不足} & 组内采样多样性随训练下降 \\
+\textbf{奖励信号稀疏} & 数学/代码任务中大量回答得 0 分，有效信号少 \\
+\textbf{Clip 机制的局限} & 对正负优势的裁剪是对称的，不够灵活 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{DAPO 的核心思想}
+
+\textbf{论文}：\textit{DAPO: An Open-Source LLM Reinforcement Learning System} (ByteDance, 2025)
+
+DAPO 在 GRPO 基础上提出了 \textbf{4 个关键改进}，系统性地解决上述问题。
+
+\section{DAPO 的四大改进}
+
+\subsection{改进一：Clip-Higher（非对称裁剪）}
+
+\textbf{问题}：标准 PPO/GRPO 的 Clip 对正负优势是对称的：
+
+\[
+\text{clip}(r_t, 1-\epsilon, 1+\epsilon)
+\]
+
+这意味着"增大好回答概率"和"减小差回答概率"的幅度限制相同。
+
+\textbf{DAPO 的改进}：对正优势使用更大的裁剪范围，鼓励探索：
+
+\[
+\text{clip}(r_t, 1-\epsilon_{low}, 1+\epsilon_{high})
+\]
+
+其中 $\epsilon_{high} > \epsilon_{low}$。
+
+\begin{lstlisting}
+def clip_higher(ratio, advantages, eps_low=0.2, eps_high=0.28):
+    """非对称裁剪"""
+    # 正优势：允许更大的概率增加
+    # 负优势：正常限制概率减少
+    clipped = torch.where(
+        advantages >= 0,
+        torch.clamp(ratio, 1 - eps_low, 1 + eps_high),  # 正优势：上界更宽
+        torch.clamp(ratio, 1 - eps_low, 1 + eps_low),   # 负优势：正常裁剪
+    )
+    return clipped
+\end{lstlisting}
+
+\textbf{直觉}：对好的回答"更大胆地学习"，对差的回答"正常地抑制"。
+
+\subsection{改进二：Dynamic Sampling（动态采样）}
+
+\textbf{问题}：固定组大小 $G$ 中，很多回答可能全对或全错，导致组内方差为 0，无法学习。
+
+\begin{lstlisting}[language={}]
+示例（简单题目，G=8）:
+  回答: [正确, 正确, 正确, 正确, 正确, 正确, 正确, 正确]
+  奖励: [1, 1, 1, 1, 1, 1, 1, 1]
+  归一化优势: [0, 0, 0, 0, 0, 0, 0, 0]  ← 完全没有学习信号！
+\end{lstlisting}
+
+\textbf{DAPO 的改进}：动态过滤，只保留组内有差异的样本：
+
+\begin{lstlisting}
+def dynamic_sampling(prompts, rewards, min_std=0.01):
+    """过滤掉奖励方差过小的组"""
+    valid_indices = []
+    for i, group_rewards in enumerate(rewards):
+        if group_rewards.std() > min_std:
+            valid_indices.append(i)
+
+    if len(valid_indices) == 0:
+        return None  # 这个 batch 没有有效样本
+
+    return prompts[valid_indices], rewards[valid_indices]
+\end{lstlisting}
+
+进一步优化：\textbf{过采样 + 筛选}
+
+\begin{lstlisting}
+# 采样更多回答（如 2G 个），然后只保留有差异的 G 个
+oversample_ratio = 2
+all_responses = model.generate(prompt, num_return=G * oversample_ratio)
+all_rewards = reward_model(all_responses)
+
+# 选择奖励分布有差异的子集
+selected = select_diverse_subset(all_responses, all_rewards, target_size=G)
+\end{lstlisting}
+
+\subsection{改进三：Token-Level Policy Gradient Loss}
+
+\textbf{问题}：GRPO 使用序列级优势（整个回答一个优势值），粒度太粗。
+
+\textbf{DAPO 的改进}：在 loss 计算中对每个 token 独立计算，但使用序列级优势作为权重，并按 token 数量归一化：
+
+\[
+\mathcal{L} = -\frac{1}{\sum_{i=1}^{G}|y_i|} \sum_{i=1}^{G} \sum_{t=1}^{|y_i|} \min\left(r_t^{(i)} \hat{A}_i, \text{clip}(r_t^{(i)}) \hat{A}_i\right)
+\]
+
+关键区别：分母是\textbf{所有回答的总 token 数}，而不是回答数量 $G$。
+
+\begin{lstlisting}
+# GRPO: 按回答数量平均
+loss = token_losses.sum() / num_responses
+
+# DAPO: 按总 token 数平均
+loss = token_losses.sum() / total_tokens
+\end{lstlisting}
+
+\textbf{效果}：长回答和短回答对 loss 的贡献与其长度成正比，避免短回答主导训练。
+
+\subsection{改进四：Overlong Reward Shaping（超长回答奖励塑形）}
+
+\textbf{问题}：模型可能生成超长回答来"拖延"，或者因为截断导致答案不完整而得 0 分。
+
+\textbf{DAPO 的改进}：对被截断的回答给予软惩罚，而不是硬性的 0 分：
+
+\begin{lstlisting}
+def overlong_reward_shaping(response, reward, max_length, penalty_range=256):
+    """对超长回答进行奖励塑形"""
+    response_len = len(response)
+
+    if response_len <= max_length:
+        return reward  # 未超长，正常奖励
+
+    # 超长部分：线性衰减惩罚
+    overshoot = response_len - max_length
+    penalty = min(overshoot / penalty_range, 1.0)  # 0 到 1 之间
+
+    # 将奖励向最低分衰减
+    min_reward = -1.0
+    shaped_reward = reward * (1 - penalty) + min_reward * penalty
+
+    return shaped_reward
+\end{lstlisting}
+
+\textbf{直觉}：
+\begin{itemize}
+  \item 刚超长一点 $\to$ 轻微惩罚
+  \item 超长很多 $\to$ 严重惩罚
+  \item 避免模型学到"只要不超长就行"的 hack
+\end{itemize}
+
+\section{DAPO 的完整算法}
+
+\begin{lstlisting}
+def dapo_training_step(
+    policy_model, ref_model, reward_fn, prompts,
+    group_size=16, clip_low=0.2, clip_high=0.28,
+    beta=0.01, max_length=2048
+):
+    # 1. 组采样
+    all_responses = []
+    all_rewards = []
+    for prompt in prompts:
+        responses = policy_model.generate(prompt, num_return=group_size, temperature=1.0)
+        rewards = [reward_fn(prompt, r) for r in responses]
+
+        # 超长奖励塑形
+        rewards = [overlong_reward_shaping(r, rw, max_length) for r, rw in zip(responses, rewards)]
+
+        all_responses.append(responses)
+        all_rewards.append(torch.tensor(rewards))
+
+    # 2. 动态采样：过滤无差异的组
+    valid_mask = torch.tensor([r.std() > 0.01 for r in all_rewards])
+    if valid_mask.sum() == 0:
+        return None
+
+    # 3. 组内归一化
+    advantages = []
+    for rewards in all_rewards:
+        if rewards.std() > 0.01:
+            adv = (rewards - rewards.mean()) / rewards.std()
+        else:
+            adv = torch.zeros_like(rewards)
+        advantages.append(adv)
+
+    # 4. 计算 loss（非对称裁剪 + token 级归一化）
+    total_loss = 0
+    total_tokens = 0
+
+    for i, (responses, advs) in enumerate(zip(all_responses, advantages)):
+        if not valid_mask[i]:
+            continue
+
+        for j, (response, adv) in enumerate(zip(responses, advs)):
+            policy_logp = policy_model.log_prob(prompts[i], response)
+            old_logp = old_policy_logp[i][j]
+            ref_logp = ref_model.log_prob(prompts[i], response)
+
+            ratio = torch.exp(policy_logp - old_logp)
+
+            # 非对称裁剪
+            clipped_ratio = clip_higher(ratio, adv, clip_low, clip_high)
+
+            token_loss = -torch.min(ratio * adv, clipped_ratio * adv)
+            kl_penalty = beta * (policy_logp - ref_logp)
+
+            total_loss += (token_loss + kl_penalty).sum()
+            total_tokens += len(response)
+
+    # Token 级归一化
+    loss = total_loss / total_tokens
+
+    return loss
+\end{lstlisting}
+
+\section{DAPO vs GRPO vs PPO}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llll}
+\toprule
+特性 & PPO & GRPO & DAPO \\
+\midrule
+Value Model & 需要 & 不需要 & 不需要 \\
+裁剪方式 & 对称 & 对称 & \textbf{非对称（Clip-Higher）} \\
+采样策略 & 固定 & 固定 & \textbf{动态过滤} \\
+Loss 归一化 & 按 batch & 按回答数 & \textbf{按 token 数} \\
+超长处理 & 截断 & 截断 & \textbf{奖励塑形} \\
+熵坍缩 & 中等 & 严重 & \textbf{缓解} \\
+探索能力 & 中等 & 较弱 & \textbf{较强} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{DAPO 的实验效果}
+
+根据论文报告：
+
+\begin{itemize}
+  \item 在 AIME 2024（数学竞赛）上，DAPO 训练的模型显著优于 GRPO
+  \item 熵坍缩问题得到有效缓解，训练过程中熵下降更平缓
+  \item 在长推理链任务上表现更好（得益于超长奖励塑形）
+\end{itemize}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{DAPO 相比 GRPO 有哪些改进？} \\
+    $\to$ 四个：非对称裁剪（Clip-Higher）、动态采样、Token 级 Loss 归一化、超长奖励塑形
+
+  \item \textbf{Clip-Higher 的直觉是什么？} \\
+    $\to$ 对好回答允许更大幅度的概率增加，鼓励探索；对差回答正常抑制
+
+  \item \textbf{动态采样解决什么问题？} \\
+    $\to$ 过滤掉组内奖励无差异的样本（全对或全错），避免浪费计算
+
+  \item \textbf{为什么按 token 数归一化比按回答数归一化好？} \\
+    $\to$ 避免短回答主导训练，让长短回答的贡献与其信息量成正比
+
+  \item \textbf{超长奖励塑形的作用？} \\
+    $\to$ 对被截断的回答给予渐进惩罚，而不是硬性 0 分，提供更平滑的学习信号
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 在 GRPO 代码基础上实现 Clip-Higher
+  \item 实现动态采样过滤逻辑
+  \item 对比对称裁剪和非对称裁剪的训练曲线
+  \item 监控训练过程中的熵变化，验证 DAPO 是否缓解了熵坍缩
+  \item 实现超长奖励塑形，观察对生成长度分布的影响
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

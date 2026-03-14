@@ -1,0 +1,356 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.7 多头注意力变体详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{Multi-Head Attention（MHA）}
+
+\subsection{为什么需要多头？}
+
+单头 Attention 只能学习一种"关注模式"。但语言中存在多种关系：
+\begin{itemize}
+  \item 语法依赖（主语-谓语）
+  \item 语义关联（同义词、上下文）
+  \item 位置关系（相邻词）
+\end{itemize}
+
+多头注意力让模型\textbf{同时学习多种不同的关注模式}。
+
+\subsection{MHA 公式}
+
+\[
+\text{MHA}(Q, K, V) = \text{Concat}(\text{head}_1, ..., \text{head}_h) W^O
+\]
+
+\[
+\text{head}_i = \text{Attention}(Q W_i^Q, K W_i^K, V W_i^V)
+\]
+
+其中：
+\begin{itemize}
+  \item $h$：头数
+  \item $d_k = d_{model} / h$：每个头的维度
+  \item $W_i^Q, W_i^K, W_i^V \in \mathbb{R}^{d_{model} \times d_k}$
+  \item $W^O \in \mathbb{R}^{d_{model} \times d_{model}}$
+\end{itemize}
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, num_heads):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+
+        self.W_q = nn.Linear(d_model, d_model, bias=False)
+        self.W_k = nn.Linear(d_model, d_model, bias=False)
+        self.W_v = nn.Linear(d_model, d_model, bias=False)
+        self.W_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x, mask=None):
+        B, L, D = x.shape
+
+        # 线性投影
+        Q = self.W_q(x)  # (B, L, D)
+        K = self.W_k(x)
+        V = self.W_v(x)
+
+        # 拆分多头: (B, L, D) -> (B, num_heads, L, head_dim)
+        Q = Q.view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+        K = K.view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+        V = V.view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # Scaled Dot-Product Attention
+        scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if mask is not None:
+            scores = scores.masked_fill(mask == 0, float('-inf'))
+        weights = torch.softmax(scores, dim=-1)
+        attn_output = torch.matmul(weights, V)  # (B, num_heads, L, head_dim)
+
+        # 合并多头: (B, num_heads, L, head_dim) -> (B, L, D)
+        attn_output = attn_output.transpose(1, 2).contiguous().view(B, L, D)
+
+        return self.W_o(attn_output)
+\end{lstlisting}
+
+\subsection{MHA 的参数量和 KV Cache}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+组件 & 参数量 \\
+\midrule
+$W_Q$ & $d^2$ \\
+$W_K$ & $d^2$ \\
+$W_V$ & $d^2$ \\
+$W_O$ & $d^2$ \\
+\textbf{总计} & $4d^2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+KV Cache 大小（每层）：
+\[
+2 \times h \times L \times d_k = 2 \times L \times d
+\]
+
+当模型很大、序列很长时，KV Cache 成为显存瓶颈。
+
+\section{Multi-Query Attention（MQA）}
+
+\subsection{核心思想}
+
+\textbf{所有头共享同一组 K 和 V}，只有 Q 是多头的。
+
+论文：\textit{Fast Transformer Decoding: One Write-Head is All You Need} (Shazeer, 2019)
+
+\begin{lstlisting}[language={}]
+MHA:  每个头有独立的 Q, K, V
+MQA:  每个头有独立的 Q，但所有头共享 K 和 V
+\end{lstlisting}
+
+\subsection{公式}
+
+\[
+\text{head}_i = \text{Attention}(Q W_i^Q, K W^K, V W^V)
+\]
+
+注意 $W^K$ 和 $W^V$ 没有下标 $i$——所有头共用。
+
+\subsection{参数量和 KV Cache 对比}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+组件 & MHA & MQA \\
+\midrule
+$W_Q$ & $d^2$ & $d^2$ \\
+$W_K$ & $d^2$ & $d \times d_k$ \\
+$W_V$ & $d^2$ & $d \times d_k$ \\
+$W_O$ & $d^2$ & $d^2$ \\
+KV Cache（每层） & $2Ld$ & $2Ld_k$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+KV Cache 缩减比例：$d_k / d = 1/h$
+
+例如 32 头的模型：KV Cache 缩减为 MHA 的 \textbf{1/32}。
+
+\subsection{代价}
+
+\begin{itemize}
+  \item 模型表达能力下降（K/V 不再多样化）
+  \item 质量略有损失
+\end{itemize}
+
+\textbf{使用模型}：PaLM, Falcon
+
+\section{Grouped-Query Attention（GQA）}
+
+\subsection{核心思想}
+
+MHA 和 MQA 的折中：\textbf{将 Q 头分成若干组，每组共享一组 K/V}。
+
+论文：\textit{GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints} (Ainslie et al., 2023)
+
+\begin{lstlisting}[language={}]
+MHA:  32 个 Q 头, 32 个 KV 头  (每个 Q 头对应一个 KV 头)
+MQA:  32 个 Q 头,  1 个 KV 头  (所有 Q 头共享一个 KV 头)
+GQA:  32 个 Q 头,  8 个 KV 头  (每 4 个 Q 头共享一个 KV 头)
+\end{lstlisting}
+
+\subsection{图示}
+
+\begin{lstlisting}[language={}]
+MHA (num_kv_heads = num_heads = 8):
+Q:  [Q1] [Q2] [Q3] [Q4] [Q5] [Q6] [Q7] [Q8]
+KV: [K1] [K2] [K3] [K4] [K5] [K6] [K7] [K8]
+
+MQA (num_kv_heads = 1):
+Q:  [Q1] [Q2] [Q3] [Q4] [Q5] [Q6] [Q7] [Q8]
+KV: [---------------- K1 --------------------]
+
+GQA (num_kv_heads = 2):
+Q:  [Q1] [Q2] [Q3] [Q4] | [Q5] [Q6] [Q7] [Q8]
+KV: [------ K1 ---------] | [------ K2 ---------]
+\end{lstlisting}
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+class GroupedQueryAttention(nn.Module):
+    def __init__(self, d_model, num_heads, num_kv_heads):
+        super().__init__()
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.num_groups = num_heads // num_kv_heads  # 每组多少个 Q 头
+        self.head_dim = d_model // num_heads
+
+        self.W_q = nn.Linear(d_model, num_heads * self.head_dim, bias=False)
+        self.W_k = nn.Linear(d_model, num_kv_heads * self.head_dim, bias=False)
+        self.W_v = nn.Linear(d_model, num_kv_heads * self.head_dim, bias=False)
+        self.W_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x, mask=None):
+        B, L, _ = x.shape
+
+        Q = self.W_q(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+        K = self.W_k(x).view(B, L, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        V = self.W_v(x).view(B, L, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        # 扩展 KV 头以匹配 Q 头数量
+        # (B, num_kv_heads, L, d) -> (B, num_heads, L, d)
+        K = K.repeat_interleave(self.num_groups, dim=1)
+        V = V.repeat_interleave(self.num_groups, dim=1)
+
+        scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if mask is not None:
+            scores = scores.masked_fill(mask == 0, float('-inf'))
+        weights = torch.softmax(scores, dim=-1)
+        output = torch.matmul(weights, V)
+
+        output = output.transpose(1, 2).contiguous().view(B, L, -1)
+        return self.W_o(output)
+\end{lstlisting}
+
+\subsection{实际模型配置}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llll}
+\toprule
+模型 & num\_heads & num\_kv\_heads & 类型 \\
+\midrule
+GPT-3 & 96 & 96 & MHA \\
+PaLM & 16 & 1 & MQA \\
+\textbf{LLaMA-2 70B} & 64 & 8 & \textbf{GQA} \\
+\textbf{Qwen-2} & 40 & 8 & \textbf{GQA} \\
+\textbf{DeepSeek-V2} & 128 & 特殊 & MLA \\
+LLaMA-2 7B & 32 & 32 & MHA \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Multi-head Latent Attention（MLA）}
+
+\subsection{DeepSeek-V2 的创新}
+
+MLA 是 DeepSeek-V2 提出的更激进的 KV 压缩方案。
+
+核心思想：\textbf{将 KV 压缩到一个低维的潜在向量（latent vector）中}。
+
+\begin{lstlisting}[language={}]
+标准 GQA:
+  缓存: K (num_kv_heads * head_dim) + V (num_kv_heads * head_dim)
+
+MLA:
+  缓存: c_kv (一个低维向量, 如 512 维)
+  推理时: K = c_kv @ W_uk,  V = c_kv @ W_uv  (从潜在向量恢复)
+\end{lstlisting}
+
+\subsection{优势}
+
+\begin{itemize}
+  \item KV Cache 压缩比 GQA 更极端
+  \item 但不损失多头的多样性（恢复时每个头可以不同）
+  \item DeepSeek-V2 的 KV Cache 只有 MHA 的 \textbf{5--13\%}
+\end{itemize}
+
+\section{完整对比}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lllll}
+\toprule
+方法 & KV Cache & 质量 & 推理速度 & 代表模型 \\
+\midrule
+MHA & $2hd_kL$ & 最好 & 最慢 & GPT-3, LLaMA-7B \\
+MQA & $2d_kL$ & 较差 & 最快 & PaLM, Falcon \\
+\textbf{GQA} & $2g d_kL$ & \textbf{接近 MHA} & \textbf{快} & \textbf{LLaMA-2 70B, Qwen} \\
+MLA & 极小 & 好 & 快 & DeepSeek-V2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+其中 $g$ 是 KV 头数，$h$ 是 Q 头数，$g \ll h$。
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{MHA、MQA、GQA 的区别？}
+
+  $\rightarrow$ KV 头的共享程度不同：MHA 不共享，MQA 全共享，GQA 分组共享
+
+  \item \textbf{为什么需要 GQA？}
+
+  $\rightarrow$ 减少 KV Cache 显存，加速推理，同时保持接近 MHA 的质量
+
+  \item \textbf{GQA 的 KV Cache 节省了多少？}
+
+  $\rightarrow$ 节省为 MHA 的 $g/h$（如 $8/32 = 1/4$）
+
+  \item \textbf{MLA 和 GQA 的区别？}
+
+  $\rightarrow$ MLA 将 KV 压缩到低维潜在空间，压缩比更极端
+
+  \item \textbf{LLaMA-2 7B 和 70B 为什么用不同的注意力？}
+
+  $\rightarrow$ 7B 用 MHA（KV Cache 还能接受），70B 用 GQA（否则 KV Cache 太大）
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 实现 MHA、MQA、GQA，对比参数量和 KV Cache 大小
+  \item 计算 LLaMA-2 70B 在 4K 上下文时的 KV Cache 大小（GQA vs 假设用 MHA）
+  \item 阅读 LLaMA-2 源码中 GQA 的 \texttt{repeat\_interleave} 实现
+  \item 阅读 DeepSeek-V2 论文中 MLA 的描述
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

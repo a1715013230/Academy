@@ -1,0 +1,306 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][\text{面试高频问题}]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][\text{动手练习}]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.2 归一化技术详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{为什么需要归一化？}
+
+深度网络训练中的核心问题：\textbf{内部协变量偏移（Internal Covariate Shift）}
+\begin{itemize}
+  \item 每一层的输入分布随着前面层参数更新而不断变化
+  \item 导致训练不稳定、需要更小的学习率、收敛更慢
+\end{itemize}
+
+归一化的作用：
+\begin{itemize}
+  \item 稳定每层输入的分布
+  \item 允许使用更大的学习率
+  \item 加速收敛
+  \item 起到一定的正则化效果
+\end{itemize}
+
+\section{BatchNorm（批归一化）}
+
+\subsection{核心思想}
+
+对一个 mini-batch 内的同一特征维度做归一化。
+
+\subsection{公式}
+
+对于输入 $x \in \mathbb{R}^{B \times D}$（B 是 batch size，D 是特征维度）：
+
+\[
+\hat{x}_{:,j} = \frac{x_{:,j} - \mu_j}{\sqrt{\sigma_j^2 + \epsilon}}
+\]
+
+\[
+y_{:,j} = \gamma_j \hat{x}_{:,j} + \beta_j
+\]
+
+其中：
+\begin{itemize}
+  \item $\mu_j = \frac{1}{B}\sum_{i=1}^{B} x_{i,j}$（沿 batch 维度求均值）
+  \item $\sigma_j^2 = \frac{1}{B}\sum_{i=1}^{B} (x_{i,j} - \mu_j)^2$
+  \item $\gamma, \beta$ 是可学习的缩放和偏移参数
+\end{itemize}
+
+\subsection{BatchNorm 的问题}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+问题 & 说明 \\
+\midrule
+\textbf{依赖 batch size} & 小 batch 时统计量不准确 \\
+\textbf{训练/推理不一致} & 推理时用 running mean/var，可能有偏差 \\
+\textbf{不适合变长序列} & NLP 中序列长度不同，batch 统计不合理 \\
+\textbf{不适合自回归} & 因果模型中不能看到未来 token 的统计信息 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{结论：BatchNorm 在 LLM 中几乎不使用。}
+
+\section{LayerNorm（层归一化）}
+
+\subsection{核心思想}
+
+对单个样本的所有特征维度做归一化（不依赖 batch）。
+
+\subsection{公式}
+
+对于输入 $x \in \mathbb{R}^{B \times D}$，对每个样本 $x_i$：
+
+\[
+\hat{x}_i = \frac{x_i - \mu_i}{\sqrt{\sigma_i^2 + \epsilon}}
+\]
+
+\[
+y_i = \gamma \odot \hat{x}_i + \beta
+\]
+
+其中：
+\begin{itemize}
+  \item $\mu_i = \frac{1}{D}\sum_{j=1}^{D} x_{i,j}$（沿特征维度求均值）
+  \item $\sigma_i^2 = \frac{1}{D}\sum_{j=1}^{D} (x_{i,j} - \mu_i)^2$
+\end{itemize}
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+class LayerNorm(nn.Module):
+    def __init__(self, d_model, eps=1e-6):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.ones(d_model))
+        self.beta = nn.Parameter(torch.zeros(d_model))
+        self.eps = eps
+
+    def forward(self, x):
+        # x: (batch, seq_len, d_model)
+        mean = x.mean(dim=-1, keepdim=True)
+        var = x.var(dim=-1, keepdim=True, unbiased=False)
+        x_norm = (x - mean) / torch.sqrt(var + self.eps)
+        return self.gamma * x_norm + self.beta
+\end{lstlisting}
+
+\subsection{BatchNorm vs LayerNorm 对比}
+
+\begin{lstlisting}[language={}]
+输入张量: (Batch, SeqLen, Dim)
+
+BatchNorm: 沿 Batch 维度归一化
+  ┌─────────────┐
+  │ sample 1    │ ──┐
+  │ sample 2    │ ──┤── 对同一个特征位置，跨所有样本求 mean/var
+  │ sample 3    │ ──┘
+  └─────────────┘
+
+LayerNorm: 沿 Dim 维度归一化
+  ┌─────────────┐
+  │ sample 1    │ ── 对这个样本的所有特征求 mean/var
+  ├─────────────┤
+  │ sample 2    │ ── 对这个样本的所有特征求 mean/var
+  ├─────────────┤
+  │ sample 3    │ ── 对这个样本的所有特征求 mean/var
+  └─────────────┘
+\end{lstlisting}
+
+\section{RMSNorm（Root Mean Square Normalization）}
+
+\subsection{核心思想}
+
+LayerNorm 的简化版：\textbf{去掉均值中心化，只做缩放}。
+
+论文观点：LayerNorm 的成功主要来自缩放不变性（re-scaling），而非重新中心化（re-centering）。
+
+\subsection{公式}
+
+\[
+\text{RMSNorm}(x) = \frac{x}{\text{RMS}(x)} \cdot \gamma
+\]
+
+\[
+\text{RMS}(x) = \sqrt{\frac{1}{D}\sum_{j=1}^{D} x_j^2 + \epsilon}
+\]
+
+注意：\textbf{没有 $\beta$（偏移）参数，也没有减均值操作}。
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+class RMSNorm(nn.Module):
+    def __init__(self, d_model, eps=1e-6):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.ones(d_model))
+        self.eps = eps
+
+    def forward(self, x):
+        # x: (batch, seq_len, d_model)
+        rms = torch.sqrt(torch.mean(x ** 2, dim=-1, keepdim=True) + self.eps)
+        return self.gamma * (x / rms)
+\end{lstlisting}
+
+\subsection{RMSNorm vs LayerNorm}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+特性 & LayerNorm & RMSNorm \\
+\midrule
+减均值 & 是 & 否 \\
+除标准差 & 是 & 除 RMS \\
+可学习参数 & $\gamma, \beta$ & 仅 $\gamma$ \\
+计算量 & 较多（需要 mean + var） & 较少（只需 mean of squares） \\
+效果 & 好 & 几乎相同 \\
+使用模型 & GPT-2, BERT & \textbf{LLaMA, Qwen, DeepSeek} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{现代 LLM 几乎都用 RMSNorm。}
+
+\section{Pre-Norm vs Post-Norm}
+
+\subsection{Post-Norm（原始 Transformer）}
+
+\begin{lstlisting}[language={}]
+x → Attention → Add(x) → LayerNorm → FFN → Add → LayerNorm → output
+\end{lstlisting}
+
+\begin{lstlisting}
+# Post-Norm
+x = layer_norm(x + attention(x))
+x = layer_norm(x + ffn(x))
+\end{lstlisting}
+
+\subsection{Pre-Norm（现代 LLM 标配）}
+
+\begin{lstlisting}[language={}]
+x → LayerNorm → Attention → Add(x) → LayerNorm → FFN → Add → output
+\end{lstlisting}
+
+\begin{lstlisting}
+# Pre-Norm
+x = x + attention(layer_norm(x))
+x = x + ffn(layer_norm(x))
+\end{lstlisting}
+
+\subsection{对比}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+特性 & Post-Norm & Pre-Norm \\
+\midrule
+训练稳定性 & 差（需要 warmup） & 好（梯度更稳定） \\
+最终性能 & 略好（有争议） & 略差（有争议） \\
+深层网络 & 难训练 & 容易训练 \\
+使用场景 & BERT, 原始 Transformer & \textbf{GPT, LLaMA, 几乎所有 LLM} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{为什么 Pre-Norm 更稳定？}
+
+Pre-Norm 中残差连接的梯度路径更"干净"：
+
+\begin{lstlisting}[language={}]
+Post-Norm: 梯度需要穿过 LayerNorm → 梯度可能被压缩
+Pre-Norm:  残差路径上没有 LayerNorm → 梯度直接传递（类似 ResNet 的 identity shortcut）
+\end{lstlisting}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{LayerNorm 和 BatchNorm 的区别？为什么 LLM 用 LayerNorm？}
+
+  $\to$ 归一化维度不同；LayerNorm 不依赖 batch，适合变长序列和自回归
+
+  \item \textbf{RMSNorm 相比 LayerNorm 的优势？}
+
+  $\to$ 去掉均值中心化，计算更快，效果几乎相同
+
+  \item \textbf{Pre-Norm 和 Post-Norm 的区别？为什么现代 LLM 用 Pre-Norm？}
+
+  $\to$ Pre-Norm 训练更稳定，残差路径上梯度传递更顺畅
+
+  \item \textbf{为什么 RMSNorm 不需要减均值？}
+
+  $\to$ 论文实验表明缩放不变性是归一化成功的主要因素
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 分别实现 LayerNorm 和 RMSNorm，对比输出
+  \item 在一个简单的 Transformer 上对比 Pre-Norm 和 Post-Norm 的训练曲线
+  \item 阅读 LLaMA 源码中 RMSNorm 的实现
+  \item 计算 RMSNorm 相比 LayerNorm 节省的 FLOPs
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

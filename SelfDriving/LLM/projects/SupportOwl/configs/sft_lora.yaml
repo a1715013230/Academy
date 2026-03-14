@@ -1,0 +1,10 @@
+# Optional LoRA config for router / tool policy tuning
+
+base_model: Qwen/Qwen2.5-7B-Instruct
+finetuning_type: lora
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0.05
+cutoff_len: 4096
+learning_rate: 2.0e-4
+num_train_epochs: 2

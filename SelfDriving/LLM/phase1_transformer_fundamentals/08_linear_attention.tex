@@ -1,0 +1,280 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.8 线性 Attention 详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{标准 Attention 的瓶颈}
+
+标准 Attention 的复杂度：
+
+\[
+\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) V
+\]
+
+\begin{itemize}
+  \item 时间复杂度：$O(n^2 d)$
+  \item 空间复杂度：$O(n^2)$（存储注意力矩阵）
+\end{itemize}
+
+当序列长度 $n$ 很大时（如 100K+ tokens），$n^2$ 成为不可承受的瓶颈。
+
+\section{线性 Attention 的核心思想}
+
+\subsection{关键观察}
+
+标准 Attention 可以写成：
+
+\[
+O_i = \frac{\sum_j \exp(q_i^T k_j) \cdot v_j}{\sum_j \exp(q_i^T k_j)}
+\]
+
+如果我们能把 $\exp(q_i^T k_j)$ 分解为 $\phi(q_i)^T \phi(k_j)$（某种核函数），那么：
+
+\[
+O_i = \frac{\phi(q_i)^T \sum_j \phi(k_j) v_j^T}{\phi(q_i)^T \sum_j \phi(k_j)}
+\]
+
+关键：$\sum_j \phi(k_j) v_j^T$ 和 $\sum_j \phi(k_j)$ 可以\textbf{先算好}，不依赖 $i$！
+
+\subsection{复杂度变化}
+
+\begin{lstlisting}[language={}]
+标准 Attention:
+  Step 1: QK^T        -> O(n^2 d)    先算 n*n 的注意力矩阵
+  Step 2: (QK^T)V     -> O(n^2 d)    再乘 V
+
+线性 Attention:
+  Step 1: K^T V       -> O(n d^2)    先算 d*d 的矩阵（与 n 无关！）
+  Step 2: Q(K^T V)    -> O(n d^2)    再乘 Q
+
+复杂度: O(n^2 d) -> O(n d^2)
+当 n >> d 时，这是巨大的加速！
+\end{lstlisting}
+
+\section{经典线性 Attention 方法}
+
+\subsection{Linear Transformer（Katharopoulos et al., 2020）}
+
+使用 $\phi(x) = \text{elu}(x) + 1$ 作为核函数：
+
+\begin{lstlisting}
+def linear_attention(Q, K, V):
+    """
+    Q, K, V: (batch, seq_len, d)
+    """
+    # 特征映射
+    Q = torch.nn.functional.elu(Q) + 1
+    K = torch.nn.functional.elu(K) + 1
+
+    # 先算 KV: (batch, d, d)
+    KV = torch.einsum('bnd,bnm->bdm', K, V)
+
+    # 归一化因子: (batch, n, 1)
+    Z = 1.0 / (torch.einsum('bnd,bd->bn', Q, K.sum(dim=1)) + 1e-6)
+
+    # 输出: (batch, n, d)
+    output = torch.einsum('bnd,bdm->bnm', Q, KV) * Z.unsqueeze(-1)
+    return output
+\end{lstlisting}
+
+\subsection{问题}
+
+\begin{itemize}
+  \item 核函数近似 softmax 的精度有限
+  \item 在语言建模任务上效果通常不如标准 Attention
+  \item 因果（causal）版本的实现更复杂
+\end{itemize}
+
+\section{现代线性 Attention 架构}
+
+\subsection{RetNet（Retentive Network）}
+
+\textbf{论文}：\textit{Retentive Network: A Successor to Transformer for Large Language Models} (Sun et al., 2023)
+
+核心思想：将 Attention 重新表述为\textbf{递归（Recurrence）}形式。
+
+三种等价计算模式：
+\begin{enumerate}
+  \item \textbf{并行模式}（训练用）：类似标准 Attention，$O(n^2d)$
+  \item \textbf{递归模式}（推理用）：$O(1)$ 每步，不需要 KV Cache
+  \item \textbf{分块模式}（混合）：块内并行，块间递归
+\end{enumerate}
+
+\begin{lstlisting}
+# 递归模式（推理时）
+# 状态 S: (d, d) 矩阵，固定大小，不随序列增长！
+S = torch.zeros(d, d)
+for t in range(seq_len):
+    S = gamma * S + k[t].unsqueeze(1) * v[t].unsqueeze(0)  # 状态更新
+    o[t] = q[t] @ S  # 输出
+\end{lstlisting}
+
+\textbf{优势}：推理时状态大小固定（$d \times d$），不像 KV Cache 随序列线性增长。
+
+\subsection{Mamba（Structured State Space Model）}
+
+\textbf{论文}：\textit{Mamba: Linear-Time Sequence Modeling with Selective State Spaces} (Gu \& Dao, 2023)
+
+核心思想：基于\textbf{状态空间模型（SSM）}，引入\textbf{选择性机制}。
+
+\begin{lstlisting}[language={}]
+标准 SSM（线性时不变）:
+  h_t = A h_{t-1} + B x_t
+  y_t = C h_t
+
+Mamba（选择性 SSM）:
+  B_t, C_t, Delta_t = f(x_t)    <-- 参数依赖于输入！
+  h_t = A_bar_t h_{t-1} + B_bar_t x_t
+  y_t = C_t h_t
+\end{lstlisting}
+
+关键创新：
+\begin{itemize}
+  \item \textbf{选择性}：$B, C, \Delta$ 是输入的函数，让模型能"选择"记住或遗忘信息
+  \item \textbf{硬件感知算法}：利用 GPU 的 SRAM/HBM 层次结构高效计算
+  \item 复杂度：$O(n)$（线性！）
+\end{itemize}
+
+\subsection{Mamba-2}
+
+将 Mamba 与线性 Attention 统一到\textbf{状态空间对偶（SSD）}框架下：
+
+\[
+\text{SSM} \leftrightarrow \text{Linear Attention（带衰减）}
+\]
+
+这个统一视角表明：线性 Attention 和 SSM 本质上是同一类模型的不同计算方式。
+
+\subsection{RWKV}
+
+\textbf{论文}：\textit{RWKV: Reinventing RNNs for the Transformer Era}
+
+核心思想：用\textbf{线性注意力 + 时间衰减}模拟 Transformer 的能力。
+
+\begin{lstlisting}
+# RWKV 的核心递推
+# wkv 计算（简化版）
+for t in range(T):
+    wkv[t] = (a + exp(bonus + k[t]) * v[t]) / (b + exp(bonus + k[t]))
+    a = decay * a + exp(k[t]) * v[t]
+    b = decay * b + exp(k[t])
+\end{lstlisting}
+
+特点：
+\begin{itemize}
+  \item 训练时可以并行（类似 Transformer）
+  \item 推理时是 RNN（$O(1)$ 每步）
+  \item 完全开源，有活跃社区
+\end{itemize}
+
+\section{线性 Attention vs 标准 Attention}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+特性 & 标准 Attention & 线性 Attention / SSM \\
+\midrule
+训练复杂度 & $O(n^2 d)$ & $O(nd^2)$ 或 $O(nd)$ \\
+推理复杂度（每步） & $O(nd)$（需要 KV Cache） & $O(d^2)$ 或 $O(d)$ \\
+KV Cache & $O(nd)$，随序列线性增长 & $O(d^2)$，\textbf{固定大小} \\
+长序列能力 & 受限于显存 & 理论上无限长 \\
+建模能力 & 强（精确的全局注意力） & 较弱（近似或有损压缩） \\
+实际效果 & 目前最好 & 在追赶，某些任务已接近 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{混合架构：当前趋势}
+
+纯线性 Attention 在质量上仍有差距，当前趋势是\textbf{混合架构}：
+
+\begin{lstlisting}[language={}]
+Jamba (AI21):     Mamba 层 + Transformer 层 交替
+Zamba:            大部分 Mamba 层 + 少量 Attention 层
+DeepSeek-V3:      MLA (高效 Attention) + 可能的混合
+\end{lstlisting}
+
+思路：用少量标准 Attention 层处理需要精确全局关注的信息，大部分层用线性模型节省计算。
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{标准 Attention 的复杂度瓶颈是什么？}
+
+  $\rightarrow$ $O(n^2)$ 的时间和空间复杂度
+
+  \item \textbf{线性 Attention 如何将复杂度降到线性？}
+
+  $\rightarrow$ 利用核函数分解，改变矩阵乘法顺序：先算 $K^TV$（$d \times d$），再乘 $Q$
+
+  \item \textbf{Mamba 的核心创新是什么？}
+
+  $\rightarrow$ 选择性 SSM：让状态转移参数依赖于输入，实现内容感知的信息选择
+
+  \item \textbf{线性 Attention 的推理优势是什么？}
+
+  $\rightarrow$ 状态大小固定（$O(d^2)$），不像 KV Cache 随序列增长
+
+  \item \textbf{为什么纯线性 Attention 还没有取代 Transformer？}
+
+  $\rightarrow$ 建模能力有差距，特别是在需要精确长距离检索的任务上
+
+  \item \textbf{当前的趋势是什么？}
+
+  $\rightarrow$ 混合架构（Mamba + Attention），结合两者优势
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 实现简单的线性 Attention，对比标准 Attention 在不同序列长度上的速度
+  \item 实现 RetNet 的递归模式，验证状态大小不随序列增长
+  \item 阅读 Mamba 论文的 Section 3（选择性 SSM）
+  \item 在长序列任务上对比 Transformer 和 Mamba 的显存占用
+  \item 了解 RWKV 的开源生态
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

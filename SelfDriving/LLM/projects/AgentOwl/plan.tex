@@ -1,0 +1,517 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\input{../../preamble.tex}
+
+\title{AgentOwl v1 方案文档\\多步工具调用决策：SFT $\rightarrow$ GRPO $\rightarrow$ DPO(消融) $\rightarrow$ Data Flywheel}
+\author{}
+\date{2026-02}
+
+\begin{document}
+\maketitle
+
+\begin{keypoint}[一句话定义]
+训练 7B 模型学会多步工具调用决策与参数填充，并在 BFCL V3 上取得可验证提升。
+\end{keypoint}
+
+\section{项目定位与 MathOwl 关系}
+\textbf{为什么做这个项目}：小模型工具调用是热点方向，xLAM-1B 超 GPT-3.5 说明“训练方法 + 数据”往往比模型规模更关键。AgentOwl 用 7B 验证 RLVR 在工具调用场景的有效性。\\
+\textbf{面试一句话串联}：MathOwl 证明“可验证推理后训练”，AgentOwl 证明“多步工具决策后训练”，同一条 RLVR 主线的两种落地。
+
+\begin{itemize}[leftmargin=1.5em]
+  \item AgentOwl 关注“工具调用决策”，MathOwl 关注“可验证推理正确性”。
+  \item 两者互补：同是 RLVR 思路的不同落地场景（函数调用 vs 数学推理）。
+  \item 面试叙事：既能做后训练，也能做可执行系统。
+\end{itemize}
+
+% ============================================================
+\section{任务定义（输入输出协议）}
+\begin{interviewbox}[输入输出协议]
+\textbf{输入}：用户指令 + 工具定义（JSON schema）。\\
+\textbf{输出}：工具调用 JSON（tool\_calls）+ 最终回答。\\
+\textbf{核心指标}：Tool Selection Accuracy / Parameter Accuracy / Task Completion Rate。
+\end{interviewbox}
+
+% ============================================================
+\section{技术栈}
+\begin{itemize}[leftmargin=1.5em]
+  \item 基座模型：Qwen2.5-7B-Instruct
+  \item SFT：LLaMA-Factory（LoRA）
+  \item GRPO：TRL GRPOTrainer + vLLM 采样
+  \item 硬件：A100-40G（单卡为主）
+\end{itemize}
+
+% ============================================================
+\section{技术方案（核心设计）}
+\begin{itemize}[leftmargin=1.5em]
+  \item 训练路线：SFT（学格式）$\rightarrow$ GRPO（学决策）$\rightarrow$ DPO（消融）
+  \item 工具调用格式：OpenAI Function Calling JSON schema（不使用 ReAct）
+  \item 奖励函数：$R = 0.3\,\text{tool\_select} + 0.3\,\text{param\_correct} + 0.4\,\text{task\_complete}$
+  \item 多步链奖励：默认只看最终结果（简单、稳定），必要时加轻量步骤惩罚
+\end{itemize}
+
+\subsection{奖励分量定义（判定逻辑）}
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{tool\_select}：预测工具名 == GT 工具名（binary）。
+  \item \textbf{param\_correct}：解析参数 JSON 后做 key-level 匹配；必填键必须一致，数值允许归一化。
+  \item \textbf{task\_complete}：最终答案是否正确（对照工具返回或标准答案）。
+\end{itemize}
+
+\subsection{多步链奖励说明}
+\begin{itemize}[leftmargin=1.5em]
+  \item 只看最终结果：中间步骤难稳定标注，且容易被“刷步骤”投机。
+  \item 必要时加轻量惩罚：多余工具调用扣分，约束无意义链路。
+\end{itemize}
+
+\subsection{LoRA 超参与取舍}
+\begin{itemize}[leftmargin=1.5em]
+  \item SFT：r=64, alpha=128（容量大，先学格式与协议）
+  \item GRPO：r=16, alpha=32（更新幅度小，稳定优先）
+\end{itemize}
+
+% ============================================================
+\section{训练路线图（全链路）}
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+阶段 & 目标 \\
+\midrule
+数据工程 & 数据混合与格式统一，构造负样本 \\
+SFT 冷启动 & 学会工具调用协议与 JSON 格式 \\
+GRPO 对齐 & 优化工具选择与参数正确性 \\
+DPO 消融 & 与 GRPO 做对照实验 \\
+数据飞轮 & 回流 hard cases 迭代提升 \\
+评估+部署 & BFCL V3 指标 + Demo 上线 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ============================================================
+\section{工具集设计}
+\begin{itemize}[leftmargin=1.5em]
+  \item 工具数量：建议 20--50 个（太少学不到泛化，太多 7B 记不住）
+  \item 工具分类：信息检索类 / 计算类 / 数据操作类 / 外部 API 类
+  \item 注入方式：工具定义放在 system prompt 或单独 tool 字段（需全链路一致）
+\end{itemize}
+
+\section{工具定义（JSON schema 示例）}
+\begin{lstlisting}[language=Python]
+tools = [
+  {
+    "type": "function",
+    "function": {
+      "name": "search_paper",
+      "description": "Search papers by title/keyword",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string"},
+          "top_k": {"type": "integer"}
+        },
+        "required": ["query"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "calculator",
+      "description": "Compute math expression",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "expression": {"type": "string"}
+        },
+        "required": ["expression"]
+      }
+    }
+  }
+]
+\end{lstlisting}
+
+% ============================================================
+\section{数据工程}
+\subsection{数据集}
+\begin{itemize}[leftmargin=1.5em]
+  \item Glaive Function Calling v2（113k）：主数据源（HF ID 示例：\texttt{glaiveai/glaive-function-calling-v2}）
+  \item ToolBench（12.6k）：多步链补充（HF ID 示例：\texttt{ToolBench/ToolBench}）
+  \item AgentInstruct（1.8k，AgentTuning）：多样性补充（HF ID：\texttt{THUDM/AgentInstruct}）
+\end{itemize}
+
+\subsection{混合比例与样本结构}
+\begin{itemize}[leftmargin=1.5em]
+  \item 数据混合：Glaive 70\% / ToolBench 20\% / AgentInstruct 10\%
+  \item 无需工具样本：占比 10--15\%，防止过度调用
+  \item 多步 vs 单步：建议 30\% 多步 / 70\% 单步（先稳再难）
+\end{itemize}
+
+\subsection{数据规模建议}
+建议 SFT 规模约 110k：Glaive 抽样 80k + ToolBench 12.6k + AgentInstruct 1.8k + 负样本约 15k。
+
+\subsection{样本格式示例（必须写清）}
+\begin{lstlisting}[language=Python]
+{
+  "messages": [
+    {"role": "system", "content": "You can call tools via JSON schema."},
+    {"role": "user", "content": "Find the paper 'Attention Is All You Need' and give the year."},
+    {"role": "assistant", "tool_calls": [
+        {"id": "call_1", "type": "function",
+         "function": {"name": "search_paper", "arguments": "{\"query\":\"Attention Is All You Need\",\"top_k\":3}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "{\"title\":\"Attention Is All You Need\",\"year\":2017}"},
+    {"role": "assistant", "content": "The paper was published in 2017."}
+  ]
+}
+\end{lstlisting}
+
+\subsection{清洗规则}
+\begin{itemize}[leftmargin=1.5em]
+  \item 去重：按 \texttt{(instruction, tool\_name, args)} 去重
+  \item 过滤：无效 JSON / 缺 required 参数 / 无 tool 结果样本
+  \item 规范化：统一参数名、数值格式、工具名称
+  \item 构造“无需工具”负样本，避免过度调用
+\end{itemize}
+
+\subsection{脚本清单（你要手写的四个脚本）}
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+脚本 & 做什么 & 关键验收 \\
+\midrule
+\texttt{01\_download\_data.py} & 下载三份数据集 & 样本数打印正确 \\
+\texttt{02\_build\_sft\_data.py} & 统一格式并切分 & 产出 train/val \\
+\texttt{03\_quality\_filter.py} & 过滤无效调用 & 过滤前后数量对比 \\
+\texttt{04\_build\_negative\_samples.py} & 构造负样本 & 负样本占比达标 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ============================================================
+\section{关键难点（Agent 版）}
+\begin{itemize}[leftmargin=1.5em]
+  \item 工具调用 JSON 解析：模型输出需严格符合 schema，否则无法执行。
+  \item 多步链中断处理：中间步骤错误会级联失败，训练要抑制无效链路。
+\end{itemize}
+
+% ============================================================
+\section{阶段二：SFT 训练（冷启动）}
+\subsection{为什么必须先做 SFT}
+\begin{itemize}[leftmargin=1.5em]
+  \item 不做 SFT 直接 GRPO：输出格式乱，奖励近乎全 0。
+  \item SFT 目标：先学会 tool\_calls JSON 协议，再学决策。
+\end{itemize}
+
+\subsection{LLaMA-Factory 配置（示例）}
+\begin{lstlisting}[language=Python]
+model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+stage: sft
+finetuning_type: lora
+lora_rank: 64
+lora_alpha: 128
+lora_dropout: 0.05
+lora_target: all
+cutoff_len: 4096
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 16
+learning_rate: 2.0e-4
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+num_train_epochs: 3
+bf16: true
+output_dir: outputs/sft_lora
+\end{lstlisting}
+
+\begin{interviewbox}[面试高频：模板对齐坑点]
+SFT、TRL、vLLM 三处必须使用同一 chat template，否则 tool\_calls 格式会漂移。
+\end{interviewbox}
+
+% ============================================================
+\section{阶段三：GRPO（核心亮点）}
+\subsection{Reward 函数（完整代码）}
+\begin{lstlisting}[language=Python]
+def tool_reward(pred_tool, pred_args, gt_tool, gt_args, task_ok):
+    tool_select = 1.0 if pred_tool == gt_tool else 0.0
+    param_correct = key_level_match(pred_args, gt_args)  # [0,1]
+    task_complete = 1.0 if task_ok else 0.0
+    return 0.3*tool_select + 0.3*param_correct + 0.4*task_complete
+\end{lstlisting}
+
+\subsection{GRPO 配置（示例）}
+\begin{lstlisting}[language=Python]
+GRPOConfig(
+  output_dir="outputs/grpo",
+  per_device_train_batch_size=2,
+  num_generations=8,
+  max_completion_length=1024,
+  learning_rate=1e-5,
+  beta=0.04,
+  num_train_epochs=1,
+  use_vllm=True,
+)
+\end{lstlisting}
+
+\subsection{涌现行为（可讲素材）}
+\begin{itemize}[leftmargin=1.5em]
+  \item 早期：频繁乱调用或过度调用工具
+  \item 中期：能选对工具但参数错误
+  \item 后期：工具选择稳定，参数正确率提升
+\end{itemize}
+
+% ============================================================
+\section{阶段三b：DPO 消融（对照实验）}
+\begin{lstlisting}[language=Python]
+def build_dpo_pairs(samples, model):
+    pairs = []
+    for s in samples:
+        outs = model.sample(s["instruction"], n=8)
+        scored = [(o, score(o, s)) for o in outs]
+        scored.sort(key=lambda x: x[1], reverse=True)
+        pairs.append({"prompt": s["instruction"],
+                      "chosen": scored[0][0],
+                      "rejected": scored[-1][0]})
+    return pairs
+\end{lstlisting}
+\textbf{预期结论}：GRPO 在工具选择与参数正确性上优于 DPO。
+
+% ============================================================
+\section{阶段四：数据飞轮}
+\begin{itemize}[leftmargin=1.5em]
+  \item 回流策略：筛选高 reward + hard cases 回流
+  \item 混合比例：回流 30\% + 原始 70\%
+  \item 停止条件：验证集提升连续 2 轮 < 0.2\%
+\end{itemize}
+
+% ============================================================
+\section{评估方案（BFCL V3）}
+\begin{itemize}[leftmargin=1.5em]
+  \item 主评测：BFCL V3（HF ID：\texttt{gorilla-llm/Berkeley-Function-Calling-Leaderboard}），包含 multi-turn / multi-step 子任务。
+  \item seen/unseen 拆分：工具集按 80/20 切分，分别报告 Tool Select / Param Acc / Task Complete。
+  \item ToolBench 评测使用本地缓存/模拟环境，避免 API 漂移；主评测以 BFCL V3 静态集为准。
+\end{itemize}
+
+\section{评估代码框架（必须落地）}
+\begin{lstlisting}[language=Python]
+def evaluate(samples, model):
+    total = 0
+    tool_ok = 0
+    param_ok = 0
+    task_ok = 0
+    for s in samples:
+        pred = model.generate(s["instruction"])
+        pred_tool, pred_args, pred_answer = parse_pred(pred)
+        gt_tool, gt_args, gt_answer = parse_gt(s)
+        total += 1
+        tool_ok += int(pred_tool == gt_tool)
+        param_ok += int(key_level_match(pred_args, gt_args) == 1.0)
+        task_ok += int(check_answer(pred_answer, gt_answer))
+    return {
+        "tool_select_acc": tool_ok / total,
+        "param_acc": param_ok / total,
+        "task_complete": task_ok / total,
+    }
+
+def classify_error(sample, pred):
+    if not pred.get("tool_calls"):
+        return "format_error"
+    pred_tool, pred_args, pred_answer = parse_pred(pred)
+    gt_tool, gt_args, gt_answer = parse_gt(sample)
+    if pred_tool != gt_tool:
+        return "tool_error"
+    if key_level_match(pred_args, gt_args) < 1.0:
+        return "param_error"
+    if not check_answer(pred_answer, gt_answer):
+        return "final_error"
+    return "correct"
+\end{lstlisting}
+
+% ============================================================
+\section{评估与消融表（占位）}
+\begin{center}
+\begin{tabular}{lccccc}
+\toprule
+模型 & Tool Select & Param Acc & Task Complete & Avg Tool Calls & Cost \\
+\midrule
+Qwen2.5-7B baseline & -- & -- & -- & -- & -- \\
+GPT-3.5-Turbo & -- & -- & -- & -- & -- \\
+GPT-4o API & -- & -- & -- & -- & -- \\
+SFT-only & -- & -- & -- & -- & -- \\
+SFT + DPO & -- & -- & -- & -- & -- \\
+SFT + GRPO & -- & -- & -- & -- & -- \\
+SFT + GRPO（unseen tools） & -- & -- & -- & -- & -- \\
+SFT + GRPO + Flywheel & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{典型失败案例分类}
+\begin{itemize}[leftmargin=1.5em]
+  \item 工具选错（tool selection error）
+  \item 参数错误（param mismatch）
+  \item 不必要调用（over-call）
+  \item 多步链中断（chain break）
+  \item 幻觉回答（final hallucination）
+\end{itemize}
+
+% ============================================================
+\section{部署与量化}
+\begin{itemize}[leftmargin=1.5em]
+  \item 部署：vLLM serve + Gradio Demo
+  \item 量化：bf16 vs AWQ-4bit，对比 Acc / 吞吐 / 显存
+\end{itemize}
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+精度 & Tool Acc & Param Acc & 吞吐/显存 \\
+\midrule
+bf16 & -- & -- & 基线 \\
+AWQ-4bit & -- & -- & 提升 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ============================================================
+\section{业界对应关系}
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+我的项目 & 业界对应 \\
+\midrule
+Glaive/ToolBench & ToolLLM/ToolBench 系列 \\
+SFT + LoRA & Instruction Tuning \\
+GRPO + 可验证奖励 & AgentTuning / RLVR \\
+函数调用对齐 & xLAM / Toolformer 风格 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ============================================================
+\section{与 MathOwl 的对比表}
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+维度 & MathOwl & AgentOwl \\
+\midrule
+任务类型 & 数学推理 & 工具调用决策 \\
+奖励设计 & 正确性为主 & 工具选择+参数+完成率 \\
+数据规模 & $\sim$40k & $\sim$120k \\
+评估基准 & GSM8K/MATH & BFCL V3 \\
+训练复杂度 & 低（单步） & 中（多步链） \\
+面试价值 & 证明 RLVR & 证明决策对齐 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ============================================================
+\section{项目结构（目录树）}
+\begin{verbatim}
+AgentOwl/
+  ├─ configs/
+  │   ├─ sft_lora.yaml
+  │   └─ grpo_config.yaml
+  ├─ data/
+  │   ├─ raw/
+  │   └─ processed/
+  ├─ rewards/
+  │   └─ tool_reward.py
+  ├─ scripts/
+  │   ├─ 01_download_data.py
+  │   ├─ 02_build_sft_data.py
+  │   ├─ 03_quality_filter.py
+  │   ├─ 04_build_negative_samples.py
+  │   ├─ 05_train_sft.py
+  │   ├─ 06_merge_sft.py
+  │   ├─ 07_build_dpo_pairs.py
+  │   ├─ 08_train_dpo.py
+  │   ├─ 09_evaluate_dpo.py
+  │   ├─ 10_train_grpo.py
+  │   ├─ 11_data_flywheel.py
+  │   ├─ 12_evaluate.py
+  │   ├─ 13a_merge_lora.py
+  │   ├─ 13b_quantize_awq.py
+  │   └─ 14_demo_gradio.py
+  ├─ plan.tex
+  ├─ interview_quick.tex
+  └─ interview_deep.tex
+\end{verbatim}
+
+% ============================================================
+\section{脚本规格总表（Week 1--5）}
+\renewcommand{\arraystretch}{1.1}
+\small
+\begin{longtable}{p{2.8cm} p{3.2cm} p{3.2cm} p{4.0cm} p{3.0cm} p{0.8cm}}
+\toprule
+脚本 & 输入 & 输出 & 核心逻辑 & 验收标准 & Week \\
+\midrule
+01\_download\_data.py & 数据集 ID & data/raw/*.jsonl & load\_dataset + to\_json & 三份数据样本数正确 & 1 \\
+02\_build\_sft\_data.py & data/raw/ & data/processed/train.jsonl, val.jsonl & 统一格式 + 切分 & 格式校验通过 & 1 \\
+03\_quality\_filter.py & data/processed/ & data/processed/filtered\_*.jsonl & 过滤无效调用/JSON & 过滤前后数量对比 & 1 \\
+04\_build\_negative\_samples.py & filtered 数据 & data/processed/negatives.jsonl & 构造无需工具负样本 & 负样本占比达标 & 1 \\
+05\_train\_sft.py & train/val + configs & outputs/sft\_lora/ & LLaMA-Factory SFT LoRA & 日志含 Training finished & 2 \\
+06\_merge\_sft.py & base + sft adapter & outputs/sft\_merged/ & LoRA 合并 & 合并后可加载推理 & 2 \\
+10\_train\_grpo.py & sft merged + prompts & outputs/grpo/ & GRPOTrainer + tool\_reward & reward 曲线上升 & 3 \\
+07\_build\_dpo\_pairs.py & sft merged + prompts & data/processed/dpo.jsonl & 采样 N 次构造偏好对 & pair 数量达标 & 4 \\
+08\_train\_dpo.py & dpo.jsonl + sft merged & outputs/dpo/ & DPOTrainer 训练 & 训练完成且 loss 下降 & 4 \\
+09\_evaluate\_dpo.py & dpo checkpoint + val & 指标日志 & 推理 + 计算指标 & 输出 DPO 指标 & 4 \\
+11\_data\_flywheel.py & 当前模型 + raw & data/processed/flywheel/ & 采样筛选回流 & 回流数量与阈值 & 4 \\
+12\_evaluate.py & checkpoints + BFCL V3 & 指标表格 & 统一评测 + 分桶 & 输出主指标 & 5 \\
+13a\_merge\_lora.py & LoRA adapter + base & merged model & 权重合并 & 合并后可推理 & 5 \\
+13b\_quantize\_awq.py & merged model + calib & awq model & AWQ 量化 & 量化模型可加载 & 5 \\
+14\_demo\_gradio.py & merged model & 本地 demo & vLLM + Gradio & 可交互推理 & 5 \\
+\bottomrule
+\end{longtable}
+\normalsize
+
+% ============================================================
+\section{脚本数据流（从输入到评估）}
+\begin{itemize}[leftmargin=1.5em]
+  \item 01/02/03/04：raw 数据 $\rightarrow$ 统一格式 $\rightarrow$ 过滤 $\rightarrow$ 负样本
+  \item 05/06：SFT 训练 $\rightarrow$ 合并模型（供 GRPO/DPO）
+  \item 10：GRPO 训练（主线）
+  \item 07/08/09：DPO 对照训练与评测（消融）
+  \item 11：飞轮回流 $\rightarrow$ 下一轮训练数据
+  \item 12/13/14：统一评估 $\rightarrow$ 合并/量化 $\rightarrow$ 演示部署
+\end{itemize}
+
+% ============================================================
+\section{5 周里程碑}
+\begin{itemize}[leftmargin=1.5em]
+  \item Week 1：数据工程（下载 + 统一格式 + 过滤 + 负样本）
+  \item Week 2：SFT 冷启动（协议与参数格式）
+  \item Week 3：GRPO 对齐（工具选择与参数正确性）
+  \item Week 4：DPO 消融 + 数据飞轮
+  \item Week 5：评估 + 部署
+\end{itemize}
+
+% ============================================================
+\section{显存估算（7B + LoRA）}
+\begin{itemize}[leftmargin=1.5em]
+  \item SFT r=64：约 25GB
+  \item GRPO G=8：约 35GB
+\end{itemize}
+
+\section{GPU 成本预算（粗估）}
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+阶段 & GPU 小时 & 成本（元） \\
+\midrule
+SFT & 10--15 & 20--30 \\
+GRPO & 20--30 & 40--60 \\
+DPO（消融） & 8--12 & 16--24 \\
+飞轮（2--3 轮） & 10--15 & 20--30 \\
+评估+部署 & 5--8 & 10--16 \\
+\midrule
+合计 & 53--80 & 106--160 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ============================================================
+\section{风险与备选方案}
+\begin{itemize}[leftmargin=1.5em]
+  \item 多步链效果差：先聚焦单步子任务评测，或换 14B 扩容验证。
+  \item GRPO 不稳定：先用 DPO 做稳态基线，再回到 GRPO。
+  \item 数据质量不足：用 GPT-4 生成高质量轨迹做再训练。
+\end{itemize}
+
+\end{document}

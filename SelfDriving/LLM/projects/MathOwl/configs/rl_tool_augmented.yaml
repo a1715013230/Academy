@@ -1,0 +1,19 @@
+# QuantOwl tool-augmented RL config template
+
+stage: rl_tool_augmented
+project_name: QuantOwl
+tool_access: true
+tools:
+  - calculator
+  - table_ops
+reward_decomposition:
+  primary: final_correctness
+  secondary:
+    - execution_validity
+    - partial_progress
+    - protocol_validity
+  regularizers:
+    - tool_overuse_penalty
+    - reward_hacking_penalty
+notes:
+  - Do not promote python_exec into the mainline.

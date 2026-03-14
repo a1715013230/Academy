@@ -1,0 +1,234 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.6 激活函数详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{激活函数在 Transformer 中的位置}
+
+Transformer 的 FFN（Feed-Forward Network）层：
+
+\begin{lstlisting}[language={}]
+FFN(x) = Activation(x @ W1 + b1) @ W2 + b2
+\end{lstlisting}
+
+激活函数在两个线性变换之间，提供\textbf{非线性}。没有激活函数，多层线性变换等价于一层。
+
+\section{经典激活函数回顾}
+
+\subsection{ReLU}
+
+\[
+\text{ReLU}(x) = \max(0, x)
+\]
+
+\begin{lstlisting}
+def relu(x):
+    return torch.maximum(x, torch.zeros_like(x))
+\end{lstlisting}
+
+\textbf{优点}：计算简单，缓解梯度消失
+
+\textbf{缺点}：负值区域梯度为 0（"死神经元"问题）
+
+\subsection{GELU（Gaussian Error Linear Unit）}
+
+\[
+\text{GELU}(x) = x \cdot \Phi(x) = x \cdot \frac{1}{2}\left[1 + \text{erf}\left(\frac{x}{\sqrt{2}}\right)\right]
+\]
+
+近似公式：
+
+\[
+\text{GELU}(x) \approx 0.5x\left(1 + \tanh\left[\sqrt{2/\pi}(x + 0.044715x^3)\right]\right)
+\]
+
+\begin{lstlisting}
+# PyTorch 内置
+output = torch.nn.functional.gelu(x)
+\end{lstlisting}
+
+\textbf{直觉}：GELU 是一个"平滑的 ReLU"
+\begin{itemize}
+  \item 正值区域接近恒等
+  \item 负值区域不是硬截断，而是平滑地趋近于 0
+  \item 可以理解为：以概率 $\Phi(x)$ 保留输入，概率 $1 - \Phi(x)$ 置零
+\end{itemize}
+
+\textbf{使用模型}：BERT, GPT-2, GPT-3
+
+\section{现代 LLM 的主流选择：SwiGLU}
+
+\subsection{GLU（Gated Linear Unit）}
+
+GLU 的核心思想：\textbf{用门控机制代替简单的激活函数}。
+
+\[
+\text{GLU}(x) = (x W_1) \otimes \sigma(x W_2)
+\]
+
+其中 $\sigma$ 是 sigmoid，$\otimes$ 是逐元素乘法。
+
+直觉：一个分支产生"内容"，另一个分支产生"门"（决定保留多少内容）。
+
+\subsection{SwiGLU}
+
+将 GLU 中的 sigmoid 替换为 Swish（SiLU）：
+
+\[
+\text{Swish}(x) = x \cdot \sigma(x) = \frac{x}{1 + e^{-x}}
+\]
+
+\[
+\text{SwiGLU}(x) = \text{Swish}(x W_1) \otimes (x W_2)
+\]
+
+完整的 FFN 变为：
+
+\[
+\text{FFN}_{SwiGLU}(x) = (\text{Swish}(x W_1) \otimes x W_2) W_3
+\]
+
+注意：SwiGLU 有\textbf{三个}权重矩阵（$W_1, W_2, W_3$），而标准 FFN 只有两个。
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+class SwiGLU_FFN(nn.Module):
+    def __init__(self, d_model, d_ff):
+        super().__init__()
+        self.w1 = nn.Linear(d_model, d_ff, bias=False)  # gate projection
+        self.w2 = nn.Linear(d_model, d_ff, bias=False)  # up projection
+        self.w3 = nn.Linear(d_ff, d_model, bias=False)   # down projection
+
+    def forward(self, x):
+        # x: (batch, seq_len, d_model)
+        gate = torch.nn.functional.silu(self.w1(x))  # Swish activation
+        up = self.w2(x)
+        return self.w3(gate * up)  # 门控 + 下投影
+\end{lstlisting}
+
+\subsection{为什么 SwiGLU 更好？}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+特性 & 标准 FFN (ReLU/GELU) & SwiGLU FFN \\
+\midrule
+权重矩阵数 & 2 ($W_1, W_2$) & 3 ($W_1, W_2, W_3$) \\
+非线性来源 & 激活函数 & 激活函数 + 门控 \\
+表达能力 & 较弱 & 更强（门控提供额外自由度） \\
+实际效果 & 好 & 更好（PaLM 论文验证） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{使用模型}：\textbf{LLaMA, Qwen, DeepSeek, Mistral} —— 几乎所有现代 LLM
+
+\subsection{隐藏层维度的调整}
+
+由于 SwiGLU 有 3 个矩阵，参数量比标准 FFN 多 50\%。为保持总参数量不变，通常将隐藏层维度从 $4d$ 调整为 $\frac{8d}{3}$（再取 256 的倍数）：
+
+\begin{lstlisting}[language={}]
+标准 FFN:  参数量 = 2 * d * 4d = 8d^2
+SwiGLU:   参数量 = 3 * d * (8d/3) = 8d^2  <-- 参数量相同
+\end{lstlisting}
+
+LLaMA-7B 的实际配置：
+\begin{itemize}
+  \item $d_{model} = 4096$
+  \item $d_{ff} = 11008$（$\approx 8/3 \times 4096 = 10922.67$，取 256 的倍数）
+\end{itemize}
+
+\section{激活函数对比总结}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llll}
+\toprule
+激活函数 & 公式 & 使用模型 & 特点 \\
+\midrule
+ReLU & $\max(0, x)$ & 早期模型 & 简单但有死神经元 \\
+GELU & $x \cdot \Phi(x)$ & BERT, GPT-2/3 & 平滑的 ReLU \\
+Swish/SiLU & $x \cdot \sigma(x)$ & EfficientNet & 自门控 \\
+\textbf{SwiGLU} & $\text{Swish}(xW_1) \otimes xW_2$ & \textbf{LLaMA, Qwen, DeepSeek} & 门控 + Swish \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{为什么需要激活函数？}
+
+  $\rightarrow$ 提供非线性，否则多层线性变换等价于一层
+
+  \item \textbf{GELU 和 ReLU 的区别？}
+
+  $\rightarrow$ GELU 是平滑版 ReLU，负值区域有非零输出，梯度更好
+
+  \item \textbf{SwiGLU 是什么？为什么现代 LLM 都用它？}
+
+  $\rightarrow$ 门控线性单元 + Swish 激活，表达能力更强，实验效果更好
+
+  \item \textbf{SwiGLU 的 FFN 有几个权重矩阵？}
+
+  $\rightarrow$ 3 个（gate, up, down），比标准 FFN 多一个
+
+  \item \textbf{SwiGLU 的隐藏层维度为什么是 8d/3 而不是 4d？}
+
+  $\rightarrow$ 为了在 3 个矩阵的情况下保持与标准 FFN 相同的参数量
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 实现 ReLU、GELU、Swish、SwiGLU，绘制函数图像和导数图像
+  \item 实现 SwiGLU FFN，对比标准 FFN 的参数量
+  \item 阅读 LLaMA 源码中 FFN 的实现
+  \item 在小模型上对比不同激活函数的训练效果
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

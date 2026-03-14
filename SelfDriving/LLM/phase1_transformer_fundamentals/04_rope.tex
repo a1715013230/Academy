@@ -1,0 +1,296 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][\text{面试高频问题}]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][\text{动手练习}]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.4 RoPE 旋转位置编码详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{RoPE 的核心思想}
+
+\textbf{论文}：\textit{RoFormer: Enhanced Transformer with Rotary Position Embedding} (Su et al., 2021)
+
+核心目标：设计一种位置编码方式，使得两个 token 的注意力分数\textbf{只依赖于它们的相对位置}。
+
+数学表述：找到一个函数 $f(x, pos)$，使得：
+
+\[
+\langle f(q, m), f(k, n) \rangle = g(q, k, m - n)
+\]
+
+即 Q 和 K 的内积只依赖于相对位置 $m - n$，而不是绝对位置 $m$ 和 $n$。
+
+\textbf{RoPE 的答案：用旋转矩阵！}
+
+\section{从 2D 直觉理解}
+
+\subsection{二维情况}
+
+考虑一个 2D 向量 $[x_1, x_2]$，将位置 $m$ 编码为旋转角度 $m\theta$：
+
+\[
+f([x_1, x_2], m) = \begin{bmatrix} \cos(m\theta) & -\sin(m\theta) \\ \sin(m\theta) & \cos(m\theta) \end{bmatrix} \begin{bmatrix} x_1 \\ x_2 \end{bmatrix}
+\]
+
+即：\textbf{把向量旋转 $m\theta$ 角度}。
+
+验证相对位置性质：
+
+\[
+\langle f(q, m), f(k, n) \rangle = \langle R_{m\theta} q, R_{n\theta} k \rangle = q^T R_{(m-n)\theta} k
+\]
+
+因为旋转矩阵的性质：$R_a^T R_b = R_{b-a}$。内积确实只依赖 $m - n$。
+
+\subsection{几何直觉}
+
+\begin{lstlisting}[language={}]
+想象一个时钟：
+- 位置 0 的向量指向 12 点方向
+- 位置 1 的向量旋转 θ 度
+- 位置 2 的向量旋转 2θ 度
+- ...
+
+两个向量的夹角 = (m-n)θ，只取决于相对距离
+\end{lstlisting}
+
+\section{高维推广}
+
+\subsection{分组旋转}
+
+对于 $d$ 维向量，将其两两分组，每组用不同频率的旋转：
+
+\[
+R_{\Theta, m} = \begin{bmatrix}
+\cos(m\theta_1) & -\sin(m\theta_1) & & & \\
+\sin(m\theta_1) & \cos(m\theta_1) & & & \\
+& & \cos(m\theta_2) & -\sin(m\theta_2) & \\
+& & \sin(m\theta_2) & \cos(m\theta_2) & \\
+& & & & \ddots
+\end{bmatrix}
+\]
+
+其中频率参数：
+
+\[
+\theta_i = 10000^{-2i/d}, \quad i = 0, 1, \ldots, d/2 - 1
+\]
+
+\subsection{高效实现（不用矩阵乘法）}
+
+利用旋转的等价形式，可以用逐元素操作实现：
+
+\[
+f(x, m) = \begin{bmatrix} x_1 \\ x_2 \\ x_3 \\ x_4 \\ \vdots \end{bmatrix} \odot \begin{bmatrix} \cos(m\theta_1) \\ \cos(m\theta_1) \\ \cos(m\theta_2) \\ \cos(m\theta_2) \\ \vdots \end{bmatrix} + \begin{bmatrix} -x_2 \\ x_1 \\ -x_4 \\ x_3 \\ \vdots \end{bmatrix} \odot \begin{bmatrix} \sin(m\theta_1) \\ \sin(m\theta_1) \\ \sin(m\theta_2) \\ \sin(m\theta_2) \\ \vdots \end{bmatrix}
+\]
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+import torch
+
+def precompute_freqs_cis(dim, max_seq_len, theta=10000.0):
+    """预计算旋转频率（复数形式）"""
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
+    t = torch.arange(max_seq_len)
+    freqs = torch.outer(t, freqs)  # (max_seq_len, dim/2)
+    freqs_cis = torch.polar(torch.ones_like(freqs), freqs)  # 复数形式: e^{i*freq}
+    return freqs_cis
+
+def apply_rotary_emb(xq, xk, freqs_cis):
+    """
+    xq, xk: (batch, seq_len, num_heads, head_dim)
+    freqs_cis: (seq_len, head_dim/2)
+    """
+    # 将实数张量视为复数
+    xq_complex = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
+    xk_complex = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
+
+    # 调整 freqs_cis 的形状以便广播
+    freqs_cis = freqs_cis.unsqueeze(0).unsqueeze(2)  # (1, seq_len, 1, head_dim/2)
+
+    # 复数乘法 = 旋转
+    xq_out = torch.view_as_real(xq_complex * freqs_cis).flatten(-2)
+    xk_out = torch.view_as_real(xk_complex * freqs_cis).flatten(-2)
+
+    return xq_out.type_as(xq), xk_out.type_as(xk)
+\end{lstlisting}
+
+\textbf{关键洞察}：复数乘法 $=$ 旋转！$(a + bi)(c + di) = (ac - bd) + (ad + bc)i$，这正是 2D 旋转。
+
+\section{RoPE 的关键性质}
+
+\subsection{相对位置编码}
+
+\[
+q_m^T k_n = (R_m q)^T (R_n k) = q^T R_m^T R_n k = q^T R_{n-m} k
+\]
+
+注意力分数只依赖相对位置 $n - m$。
+
+\subsection{远程衰减}
+
+RoPE 天然具有远程衰减特性：随着相对距离增大，注意力分数倾向于减小。
+
+直觉：高频分量旋转快，远距离时不同频率的旋转"不对齐"，导致内积减小。
+
+\subsection{不引入额外参数}
+
+RoPE 的频率是固定的（$\theta_i = 10000^{-2i/d}$），不需要学习。
+
+\section{RoPE 的长度外推扩展}
+
+训练时用 4K 长度，推理时想用 32K/128K，怎么办？
+
+\subsection{位置插值（PI, Position Interpolation）}
+
+\textbf{思想}：把长序列的位置"压缩"到训练范围内。
+
+\begin{lstlisting}
+# 原始: position = [0, 1, 2, ..., 32767]
+# PI:   position = [0, 1/8, 2/8, ..., 32767/8] = [0, 0.125, 0.25, ..., 4095.875]
+# 相当于把 32K 的位置映射到 [0, 4096) 范围内
+scale = train_length / target_length
+position = position * scale
+\end{lstlisting}
+
+\textbf{优点}：简单有效，只需少量微调
+
+\textbf{缺点}：分辨率降低，相邻 token 的位置差异变小
+
+\subsection{NTK-Aware Scaling}
+
+\textbf{思想}：不均匀缩放——高频维度少缩放，低频维度多缩放。
+
+\begin{lstlisting}
+# 修改 base theta
+# 原始: theta = 10000
+# NTK:  theta = 10000 * scale^{d/(d-2)}
+def ntk_scaled_freqs(dim, max_seq_len, theta=10000.0, scale=1.0):
+    theta_scaled = theta * (scale ** (dim / (dim - 2)))
+    freqs = 1.0 / (theta_scaled ** (torch.arange(0, dim, 2).float() / dim))
+    t = torch.arange(max_seq_len)
+    return torch.outer(t, freqs)
+\end{lstlisting}
+
+\textbf{直觉}：高频维度（编码局部信息）保持精度，低频维度（编码全局位置）扩展范围。
+
+\subsection{YaRN（Yet another RoPE extensioN）}
+
+结合 NTK 缩放 + 注意力缩放 + 温度调节，是目前效果最好的 RoPE 扩展方法之一。
+
+\subsection{各方法对比}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llll}
+\toprule
+方法 & 核心操作 & 是否需要微调 & 外推能力 \\
+\midrule
+直接外推 & 不做任何修改 & 否 & 差 \\
+PI & 线性压缩位置 & 少量微调 & 中等 \\
+NTK & 修改 base theta & 可不微调 & 较好 \\
+YaRN & NTK + 注意力缩放 & 少量微调 & 好 \\
+Dynamic NTK & 动态调整 scale & 否 & 较好 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{多模态中的 RoPE 改进}
+
+\subsection{问题}
+
+图像/视频是 2D/3D 数据，原始 RoPE 只处理 1D 序列位置。
+
+\subsection{解决方案}
+
+\textbf{2D RoPE}：将 head\_dim 分成两半，分别编码 x 和 y 坐标。
+
+\begin{lstlisting}
+# 图像 patch 位置: (row, col)
+# 前 head_dim/2 维度: 编码 row 位置
+# 后 head_dim/2 维度: 编码 col 位置
+\end{lstlisting}
+
+\textbf{3D RoPE}（用于视频）：分成三份，编码 (time, row, col)。
+
+\textbf{Qwen-VL} 等多模态模型就使用了这种扩展。
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{RoPE 的核心思想是什么？}
+
+  $\to$ 用旋转矩阵编码位置，使注意力分数只依赖相对位置
+
+  \item \textbf{RoPE 为什么用复数乘法实现？}
+
+  $\to$ 复数乘法等价于 2D 旋转，计算效率高
+
+  \item \textbf{RoPE 的频率参数 $\theta_i = 10000^{-2i/d}$ 有什么含义？}
+
+  $\to$ 不同维度用不同频率，低维高频编码局部，高维低频编码全局
+
+  \item \textbf{如何让 RoPE 支持更长的上下文？}
+
+  $\to$ PI（位置插值）、NTK 缩放、YaRN 等方法
+
+  \item \textbf{RoPE 和 ALiBi 的区别？}
+
+  $\to$ RoPE 作用在 Q/K 向量上（乘法）；ALiBi 作用在注意力分数上（加法）
+
+  \item \textbf{多模态中 RoPE 怎么处理 2D 图像？}
+
+  $\to$ 将维度分组，分别编码不同空间维度的位置
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 实现 2D 版本的 RoPE（用复数乘法）
+  \item 可视化不同频率维度的旋转模式
+  \item 实现 Position Interpolation，对比直接外推的效果
+  \item 阅读 LLaMA 源码中 \texttt{apply\_rotary\_emb} 的实现
+  \item 实现 NTK-Aware Scaling
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

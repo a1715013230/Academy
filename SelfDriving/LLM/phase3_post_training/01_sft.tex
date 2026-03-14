@@ -1,0 +1,326 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{3.1 SFT 监督微调详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{什么是 SFT？}
+
+\textbf{SFT（Supervised Fine-Tuning）}：用人工标注的高质量 (指令, 回答) 数据对预训练模型进行微调，让模型学会"遵循指令"。
+
+\begin{lstlisting}[language={}]
+预训练模型（Base Model）：只会"续写"文本，不会对话
+    ↓ SFT
+指令微调模型（Chat Model）：能理解指令并给出有用的回答
+\end{lstlisting}
+
+\subsection{为什么需要 SFT？}
+
+预训练模型的行为：
+\begin{lstlisting}[language={}]
+输入: "请介绍一下机器学习"
+输出: "的基本概念。机器学习是..."  ← 只是在续写，不是在回答
+\end{lstlisting}
+
+SFT 后的行为：
+\begin{lstlisting}[language={}]
+输入: "请介绍一下机器学习"
+输出: "机器学习是人工智能的一个分支，它使计算机能够从数据中学习..."  ← 真正在回答问题
+\end{lstlisting}
+
+\section{SFT 的数据格式}
+
+\subsection{指令数据的基本结构}
+
+\begin{lstlisting}[language={}]
+{
+    "instruction": "请将以下英文翻译成中文",
+    "input": "Machine learning is a subset of artificial intelligence.",
+    "output": "机器学习是人工智能的一个子集。"
+}
+\end{lstlisting}
+
+\subsection{多轮对话格式}
+
+\begin{lstlisting}[language={}]
+{
+    "conversations": [
+        {"role": "system", "content": "你是一个有帮助的助手。"},
+        {"role": "user", "content": "什么是深度学习？"},
+        {"role": "assistant", "content": "深度学习是机器学习的一个分支..."},
+        {"role": "user", "content": "它和传统机器学习有什么区别？"},
+        {"role": "assistant", "content": "主要区别在于特征提取方式..."}
+    ]
+}
+\end{lstlisting}
+
+\subsection{Chat Template 的作用}
+
+将对话数据转换为模型实际看到的 token 序列：
+
+\begin{lstlisting}[language={}]
+# ChatML 格式 (Qwen)
+<|im_start|>system
+你是一个有帮助的助手。<|im_end|>
+<|im_start|>user
+什么是深度学习？<|im_end|>
+<|im_start|>assistant
+深度学习是机器学习的一个分支...<|im_end|>
+\end{lstlisting}
+
+\subsection{Loss Mask}
+
+\textbf{关键}：SFT 只对 \textbf{assistant 的回答部分} 计算 loss，不对 user 的输入计算 loss。
+
+\begin{lstlisting}[language={}]
+tokens:     [system] [user_msg] [assistant_msg]
+loss_mask:  [0 0 0 ] [0 0 0 0 ] [1 1 1 1 1 1 ]
+                                  ↑ 只有这部分参与 loss 计算
+\end{lstlisting}
+
+\begin{lstlisting}
+def compute_sft_loss(logits, labels, loss_mask):
+    """
+    logits: (batch, seq_len, vocab_size)
+    labels: (batch, seq_len)  - 下一个 token 的 ID
+    loss_mask: (batch, seq_len) - 1 表示计算 loss，0 表示忽略
+    """
+    shift_logits = logits[:, :-1, :]
+    shift_labels = labels[:, 1:]
+    shift_mask = loss_mask[:, 1:]
+
+    loss = F.cross_entropy(
+        shift_logits.reshape(-1, shift_logits.size(-1)),
+        shift_labels.reshape(-1),
+        reduction='none'
+    )
+    loss = loss.reshape(shift_labels.shape)
+    loss = (loss * shift_mask).sum() / shift_mask.sum()
+    return loss
+\end{lstlisting}
+
+\section{SFT 的训练流程}
+
+\subsection{数据准备}
+
+常用开源 SFT 数据集：
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llll}
+\toprule
+数据集 & 规模 & 语言 & 特点 \\
+\midrule
+Alpaca-52K & 52K & 英文 & GPT-3.5 生成，经典入门 \\
+ShareGPT & \textasciitilde90K & 多语言 & 真实用户对话 \\
+BELLE & 200K+ & 中文 & 中文指令数据 \\
+OpenHermes & 1M+ & 英文 & 大规模高质量 \\
+Infinity-Instruct & 10M+ & 多语言 & 超大规模 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{训练配置}
+
+\begin{lstlisting}
+from transformers import TrainingArguments
+
+training_args = TrainingArguments(
+    output_dir="./sft_output",
+    num_train_epochs=3,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=8,     # 有效 batch size = 4 * 8 = 32
+    learning_rate=2e-5,                # SFT 学习率通常比预训练小
+    lr_scheduler_type="cosine",
+    warmup_ratio=0.03,
+    weight_decay=0.0,
+    bf16=True,
+    logging_steps=10,
+    save_strategy="steps",
+    save_steps=500,
+    max_grad_norm=1.0,                 # 梯度裁剪
+)
+\end{lstlisting}
+
+\subsection{使用 TRL 库进行 SFT}
+
+\begin{lstlisting}
+from trl import SFTTrainer
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from datasets import load_dataset
+
+# 加载模型和 tokenizer
+model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-2-7b")
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b")
+
+# 加载数据
+dataset = load_dataset("tatsu-lab/alpaca")
+
+# 格式化函数
+def format_instruction(example):
+    if example["input"]:
+        return f"### Instruction:\n{example['instruction']}\n\n### Input:\n{example['input']}\n\n### Response:\n{example['output']}"
+    return f"### Instruction:\n{example['instruction']}\n\n### Response:\n{example['output']}"
+
+# 训练
+trainer = SFTTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    train_dataset=dataset["train"],
+    formatting_func=format_instruction,
+    max_seq_length=2048,
+    args=training_args,
+)
+
+trainer.train()
+\end{lstlisting}
+
+\section{SFT 的关键技巧}
+
+\subsection{数据质量 > 数据数量}
+
+\textbf{LIMA 论文的发现}：仅用 1000 条精心挑选的高质量数据，就能训练出效果不错的模型。
+
+数据质量的关键维度：
+\begin{itemize}
+  \item \textbf{多样性}：覆盖不同任务类型（问答、翻译、代码、数学、创作...）
+  \item \textbf{准确性}：回答必须正确
+  \item \textbf{格式规范}：回答风格一致
+  \item \textbf{复杂度分布}：简单和复杂任务都要有
+\end{itemize}
+
+\subsection{Packing（序列打包）}
+
+将多个短样本拼接到一个长序列中，减少 padding 浪费：
+
+\begin{lstlisting}[language={}]
+不 packing:
+  [sample1 PAD PAD PAD PAD]  ← 大量 padding 浪费
+  [sample2 PAD PAD PAD PAD]
+  [sample3 PAD PAD PAD PAD]
+
+packing:
+  [sample1 sample2 sample3 sample4]  ← 充分利用序列长度
+  [sample5 sample6 sample7 PAD PAD]
+\end{lstlisting}
+
+注意：packing 时需要用 attention mask 防止不同样本之间互相关注。
+
+\subsection{学习率选择}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+微调方式 & 推荐学习率 \\
+\midrule
+全量 SFT & 1e-5 \textasciitilde{} 5e-5 \\
+LoRA SFT & 1e-4 \textasciitilde{} 3e-4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{过拟合防护}
+
+SFT 数据通常较少（几千到几十万条），容易过拟合：
+\begin{itemize}
+  \item 训练 1--3 个 epoch（不要太多）
+  \item 监控验证集 loss
+  \item 使用 LoRA 减少可训练参数
+  \item 适当的 dropout
+\end{itemize}
+
+\section{SFT 的局限性}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+局限 & 说明 \\
+\midrule
+\textbf{只学会了"模仿"} & 模型学会了回答的格式，但不一定理解什么是"好"的回答 \\
+\textbf{无法区分好坏} & 给定两个回答，SFT 模型不知道哪个更好 \\
+\textbf{对齐不足} & 可能生成有害、不安全的内容 \\
+\textbf{数据天花板} & 效果受限于标注数据的质量 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{这就是为什么需要后续的 RLHF/DPO 等对齐技术。}
+
+SFT 是对齐的第一步，后续的 DPO/PPO/GRPO 是第二步。
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{SFT 的目的是什么？} \\
+    $\to$ 让预训练模型学会遵循指令，从"续写器"变成"对话助手"
+
+  \item \textbf{SFT 的 loss 是怎么计算的？} \\
+    $\to$ 只对 assistant 回答部分计算交叉熵 loss，user 输入部分被 mask 掉
+
+  \item \textbf{SFT 数据质量和数量哪个更重要？} \\
+    $\to$ 质量更重要（LIMA 论文：1000 条高质量数据就够了）
+
+  \item \textbf{SFT 的局限性是什么？} \\
+    $\to$ 只学会模仿格式，无法区分回答好坏，对齐不足
+
+  \item \textbf{SFT 和预训练的区别？} \\
+    $\to$ 预训练用大量无标注文本学习语言能力；SFT 用少量标注数据学习指令遵循
+
+  \item \textbf{什么是 Packing？为什么需要？} \\
+    $\to$ 将多个短样本拼接到一个序列中，减少 padding 浪费，提高训练效率
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 用 TRL 的 SFTTrainer 对一个小模型做 SFT
+  \item 实现 loss mask，验证只对 assistant 部分计算 loss
+  \item 对比不同数据量（100, 1K, 10K）的 SFT 效果
+  \item 用 LoRA 做 SFT，对比全量微调
+  \item 实现 Chat Template 的 tokenization
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

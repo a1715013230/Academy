@@ -1,0 +1,16 @@
+# Eval config template for versioned troubleshooting
+
+retrieval:
+  ks: [5, 10, 20]
+
+grounding:
+  require_citations: true
+  require_claim_evidence_alignment: true
+
+tool_call:
+  exact_tool_match: true
+  allow_numeric_normalization: true
+
+end_to_end:
+  primary_metric: verification_success
+  report_passk: true

@@ -1,0 +1,16 @@
+# Router config template for versioned troubleshooting
+
+model:
+  name: Qwen/Qwen2.5-7B-Instruct
+
+decision_space:
+  - answer
+  - retrieve
+  - act
+  - escalate
+
+output_mode: structured_json
+
+limits:
+  max_tool_calls: 3
+  max_citations: 3

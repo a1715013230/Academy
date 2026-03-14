@@ -1,0 +1,383 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{2.3 RAG 检索增强生成详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{为什么需要 RAG？}
+
+\subsection{LLM 的固有局限}
+
+\begin{tabular}{ll}
+\toprule
+\textbf{问题} & \textbf{说明} \\
+\midrule
+\textbf{知识截止} & 训练数据有截止日期，无法获取最新信息 \\
+\textbf{幻觉（Hallucination）} & 模型会自信地编造不存在的事实 \\
+\textbf{私有知识缺失} & 无法访问企业内部文档、个人笔记等 \\
+\textbf{知识更新成本高} & 重新训练/微调代价巨大 \\
+\bottomrule
+\end{tabular}
+
+\subsection{RAG 的核心思想}
+
+\textbf{Retrieval-Augmented Generation}：先检索相关文档，再让 LLM 基于检索结果生成回答。
+
+\begin{lstlisting}[language={}]
+用户问题 -> 检索器（从知识库中找相关文档）-> 将文档 + 问题一起输入 LLM -> 生成回答
+\end{lstlisting}
+
+类比：开卷考试 vs 闭卷考试。RAG 让 LLM 从"闭卷"变成"开卷"。
+
+\section{RAG 的完整流程}
+
+\subsection{离线阶段（索引构建）}
+
+\begin{lstlisting}[language={}]
+文档集合
+    |
+文档切分（Chunking）
+    |
+向量化（Embedding）
+    |
+存入向量数据库（Vector Store）
+\end{lstlisting}
+
+\subsection{在线阶段（查询）}
+
+\begin{lstlisting}[language={}]
+用户问题
+    |
+问题向量化（Embedding）
+    |
+向量检索（从向量数据库中找 Top-K 相似文档）
+    |
+构造 Prompt（问题 + 检索到的文档）
+    |
+LLM 生成回答
+\end{lstlisting}
+
+\section{核心组件详解}
+
+\subsection{文档切分（Chunking）}
+
+为什么要切分？
+\begin{itemize}
+  \item 文档通常很长，超过 LLM 上下文窗口
+  \item 整篇文档中只有部分内容与问题相关
+  \item 小块文档的向量表示更精确
+\end{itemize}
+
+常见切分策略：
+
+\begin{lstlisting}
+# 1. 固定大小切分
+def fixed_size_chunk(text, chunk_size=512, overlap=50):
+    chunks = []
+    for i in range(0, len(text), chunk_size - overlap):
+        chunks.append(text[i:i + chunk_size])
+    return chunks
+
+# 2. 按语义切分（段落、章节）
+def semantic_chunk(text):
+    # 按段落分割
+    paragraphs = text.split('\n\n')
+    # 合并过短的段落，拆分过长的段落
+    ...
+
+# 3. 递归切分（LangChain 默认）
+# 按层级分隔符切分: \n\n -> \n -> 句号 -> 空格
+\end{lstlisting}
+
+切分参数选择：
+
+\begin{tabular}{lll}
+\toprule
+\textbf{参数} & \textbf{推荐值} & \textbf{说明} \\
+\midrule
+chunk\_size & 256--1024 tokens & 太小丢失上下文，太大引入噪声 \\
+overlap & 50--200 tokens & 避免关键信息被切断 \\
+\bottomrule
+\end{tabular}
+
+\subsection{向量化（Embedding）}
+
+将文本转换为稠密向量，使语义相似的文本在向量空间中距离近。
+
+常用 Embedding 模型：
+
+\begin{tabular}{lll}
+\toprule
+\textbf{模型} & \textbf{维度} & \textbf{特点} \\
+\midrule
+OpenAI text-embedding-3-small & 1536 & 商用，效果好 \\
+BGE (BAAI) & 768/1024 & 开源，中文效果好 \\
+E5 (Microsoft) & 768/1024 & 开源，多语言 \\
+GTE (Alibaba) & 768/1024 & 开源，中英文 \\
+Jina Embeddings & 768 & 开源，支持长文本 \\
+\bottomrule
+\end{tabular}
+
+\begin{lstlisting}
+from sentence_transformers import SentenceTransformer
+
+# 加载 Embedding 模型
+embed_model = SentenceTransformer('BAAI/bge-large-zh-v1.5')
+
+# 文本向量化
+texts = ["机器学习是人工智能的子领域", "深度学习使用神经网络"]
+embeddings = embed_model.encode(texts)
+# embeddings.shape: (2, 1024)
+\end{lstlisting}
+
+\subsection{向量数据库（Vector Store）}
+
+存储向量并支持高效的相似度检索。
+
+\begin{tabular}{lll}
+\toprule
+\textbf{数据库} & \textbf{特点} & \textbf{适用场景} \\
+\midrule
+FAISS & Meta 开源，纯本地，速度快 & 中小规模，本地部署 \\
+Milvus & 分布式，支持大规模 & 企业级，大规模 \\
+Chroma & 轻量级，API 简单 & 原型开发 \\
+Pinecone & 云服务，全托管 & 不想运维 \\
+Weaviate & 支持混合检索 & 需要关键词+向量混合 \\
+\bottomrule
+\end{tabular}
+
+\begin{lstlisting}
+import faiss
+import numpy as np
+
+# 构建索引
+dimension = 1024
+index = faiss.IndexFlatIP(dimension)  # 内积相似度（余弦相似度需要先归一化）
+
+# 添加向量
+vectors = np.array(embeddings, dtype='float32')
+faiss.normalize_L2(vectors)  # 归一化后内积 = 余弦相似度
+index.add(vectors)
+
+# 检索
+query_vec = embed_model.encode(["什么是机器学习？"])
+query_vec = np.array(query_vec, dtype='float32')
+faiss.normalize_L2(query_vec)
+
+distances, indices = index.search(query_vec, k=5)  # Top-5
+\end{lstlisting}
+
+\subsection{Prompt 构造}
+
+\begin{lstlisting}
+def build_rag_prompt(question, retrieved_docs):
+    context = "\n\n".join([doc.text for doc in retrieved_docs])
+
+    prompt = f"""基于以下参考资料回答问题。如果参考资料中没有相关信息，请说明。
+
+参考资料：
+{context}
+
+问题：{question}
+
+回答："""
+    return prompt
+\end{lstlisting}
+
+\section{RAG 的进阶技术}
+
+\subsection{混合检索（Hybrid Search）}
+
+结合向量检索（语义）和关键词检索（BM25）：
+
+\begin{lstlisting}[language={}]
+最终分数 = α × 向量相似度 + (1-α) × BM25 分数
+\end{lstlisting}
+
+为什么需要混合？
+\begin{itemize}
+  \item 向量检索擅长语义匹配（"汽车" $\leftrightarrow$ "轿车"）
+  \item 关键词检索擅长精确匹配（专有名词、代码、ID）
+\end{itemize}
+
+\subsection{重排序（Reranking）}
+
+检索后用更精确的模型对结果重新排序：
+
+\begin{lstlisting}[language={}]
+检索 Top-100 -> Reranker 精排 -> 取 Top-5 -> 输入 LLM
+\end{lstlisting}
+
+常用 Reranker：
+\begin{itemize}
+  \item BGE-Reranker
+  \item Cohere Rerank
+  \item Cross-Encoder 模型
+\end{itemize}
+
+\begin{lstlisting}
+from sentence_transformers import CrossEncoder
+
+reranker = CrossEncoder('BAAI/bge-reranker-large')
+
+# 对 (query, document) 对打分
+pairs = [(question, doc.text) for doc in retrieved_docs]
+scores = reranker.predict(pairs)
+
+# 按分数重排
+reranked = sorted(zip(scores, retrieved_docs), reverse=True)
+\end{lstlisting}
+
+\subsection{查询改写（Query Rewriting）}
+
+用 LLM 改写用户查询，提高检索质量：
+
+\begin{lstlisting}[language={}]
+原始查询: "transformer 为什么快"
+改写后:
+  1. "Transformer 架构相比 RNN 的计算效率优势"
+  2. "Transformer 并行计算的原理"
+  3. "self-attention 的计算复杂度分析"
+\end{lstlisting}
+
+\subsection{多跳检索（Multi-hop Retrieval）}
+
+复杂问题需要多步检索：
+
+\begin{lstlisting}[language={}]
+问题: "LLaMA 的作者所在的公司市值是多少？"
+
+第 1 跳: 检索 -> LLaMA 的作者是 Meta AI 的研究员
+第 2 跳: 检索 -> Meta 的当前市值是 ...
+\end{lstlisting}
+
+\section{RAG 的评估}
+
+\subsection{评估维度}
+
+\begin{tabular}{lll}
+\toprule
+\textbf{维度} & \textbf{指标} & \textbf{说明} \\
+\midrule
+检索质量 & Recall@K, MRR, NDCG & 检索到的文档是否相关 \\
+生成质量 & Faithfulness & 回答是否忠于检索到的文档 \\
+生成质量 & Relevance & 回答是否与问题相关 \\
+端到端 & Answer Correctness & 最终答案是否正确 \\
+\bottomrule
+\end{tabular}
+
+\subsection{常见问题与解决}
+
+\begin{tabular}{p{3.5cm}p{4cm}p{5cm}}
+\toprule
+\textbf{问题} & \textbf{原因} & \textbf{解决方案} \\
+\midrule
+检索不到相关文档 & Embedding 质量差 / 切分不当 & 换更好的 Embedding 模型，调整切分策略 \\
+检索到了但回答错误 & LLM 没有正确利用上下文 & 优化 Prompt，使用更强的 LLM \\
+回答包含幻觉 & LLM 忽略检索结果，自行编造 & 强调"只基于提供的资料回答" \\
+回答不完整 & Top-K 太小，遗漏关键信息 & 增大 K，使用重排序 \\
+\bottomrule
+\end{tabular}
+
+\section{完整 RAG Pipeline 示例}
+
+\begin{lstlisting}
+from langchain.document_loaders import PyPDFLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain.embeddings import HuggingFaceEmbeddings
+from langchain.vectorstores import FAISS
+from langchain.llms import HuggingFacePipeline
+from langchain.chains import RetrievalQA
+
+# 1. 加载文档
+loader = PyPDFLoader("paper.pdf")
+documents = loader.load()
+
+# 2. 切分
+splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+chunks = splitter.split_documents(documents)
+
+# 3. 向量化 + 存储
+embeddings = HuggingFaceEmbeddings(model_name="BAAI/bge-large-zh-v1.5")
+vectorstore = FAISS.from_documents(chunks, embeddings)
+
+# 4. 构建 RAG Chain
+retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
+qa_chain = RetrievalQA.from_chain_type(
+    llm=llm,
+    retriever=retriever,
+    return_source_documents=True
+)
+
+# 5. 查询
+result = qa_chain({"query": "这篇论文的主要贡献是什么？"})
+print(result["result"])
+\end{lstlisting}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{RAG 的核心流程是什么？} \\
+    $\to$ 文档切分 $\to$ 向量化 $\to$ 存储 $\to$ 检索 $\to$ 构造 Prompt $\to$ LLM 生成
+
+  \item \textbf{RAG 和微调的区别？什么时候用哪个？} \\
+    $\to$ RAG 适合知识密集型任务（FAQ、文档问答）；微调适合改变模型行为/风格
+
+  \item \textbf{如何提高 RAG 的检索质量？} \\
+    $\to$ 混合检索、重排序、查询改写、优化切分策略
+
+  \item \textbf{chunk\_size 怎么选？} \\
+    $\to$ 256--1024 tokens，需要根据具体场景实验
+
+  \item \textbf{RAG 中的幻觉问题怎么解决？} \\
+    $\to$ 优化 Prompt（强调忠于原文）、使用 Faithfulness 评估、添加引用
+\end{enumerate}
+\end{interviewbox}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 用 LangChain + FAISS 搭建一个简单的 PDF 问答系统
+  \item 对比不同 Embedding 模型的检索效果
+  \item 实现混合检索（BM25 + 向量检索）
+  \item 添加 Reranker，对比有无重排序的效果差异
+  \item 评估 RAG 系统的 Faithfulness 和 Relevance
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

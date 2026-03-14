@@ -1,0 +1,88 @@
+% !TEX program = xelatex
+% ===== 共享前导文件，各章节通过 \input{../preamble.tex} 引入 =====
+
+% ===== 中文支持 =====
+\usepackage{ctex}
+\usepackage{fontspec}
+
+% ===== 页面布局 =====
+\usepackage[margin=2.5cm]{geometry}
+
+% ===== 数学 =====
+\usepackage{amsmath,amssymb,amsfonts}
+
+% ===== 代码高亮 =====
+\usepackage{listings}
+\usepackage{xcolor}
+\lstdefinelanguage{pseudo}{
+  morekeywords={for,in,if,else,return,def,class,import,from,with,as,while,break,continue,None,True,False,and,or,not,try,except,pass},
+  sensitive=true,
+  morecomment=[l]{\#},
+  morestring=[b]",
+  morestring=[b]',
+}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  breakatwhitespace=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+
+% ===== 表格 =====
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{tabularx}
+
+% ===== 超链接 =====
+\usepackage{hyperref}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!70!black,
+  urlcolor=blue!70!black,
+}
+
+% ===== 其他 =====
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{titlesec}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+
+% ===== 自定义环境 =====
+\newtcolorbox{keypoint}[1][]{
+  colback=blue!5,
+  colframe=blue!50!black,
+  fonttitle=\bfseries,
+  title={#1},
+  breakable,
+}
+
+\newtcolorbox{interviewbox}[1][面试高频问题]{
+  colback=orange!5,
+  colframe=orange!60!black,
+  fonttitle=\bfseries,
+  title={#1},
+  breakable,
+}
+
+\newtcolorbox{practicebox}[1][动手练习]{
+  colback=green!5,
+  colframe=green!50!black,
+  fonttitle=\bfseries,
+  title={#1},
+  breakable,
+}

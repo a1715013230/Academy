@@ -1,0 +1,552 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{3.6 数据飞轮与工程实践详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{什么是数据飞轮？}
+
+\subsection{核心概念}
+
+\textbf{数据飞轮（Data Flywheel）}：一个自我强化的循环系统，模型的输出被用来改进训练数据，改进后的数据又训练出更好的模型。
+
+\begin{lstlisting}[language={}]
+┌─────────────┐
+│  更好的模型   │
+└──────┬──────┘
+       ↓
+┌─────────────┐
+│ 生成更好的数据 │ ← 模型自己生成/筛选训练数据
+└──────┬──────┘
+       ↓
+┌─────────────┐
+│ 更好的训练数据 │
+└──────┬──────┘
+       ↓
+┌─────────────┐
+│  训练更好的模型 │ ← 用改进后的数据训练
+└──────┬──────┘
+       ↓
+  回到起点，循环往复
+\end{lstlisting}
+
+\subsection{为什么数据飞轮是后训练的核心？}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+阶段 & 数据来源 & 瓶颈 \\
+\midrule
+预训练 & 互联网爬取（几 TB） & 数据量 \\
+SFT & 人工标注（几万条） & 标注成本 \\
+RLHF/DPO & 人工偏好标注（几万条） & 标注成本更高 \\
+\textbf{数据飞轮} & \textbf{模型自动生成+筛选} & \textbf{突破人工标注瓶颈} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{数据飞轮的关键技术}
+
+\subsection{Self-Instruct（自我指令生成）}
+
+用模型自己生成训练数据：
+
+\begin{lstlisting}
+def self_instruct(model, seed_tasks, num_generate=10000):
+    """
+    用少量种子任务引导模型生成大量新任务
+    """
+    generated_tasks = []
+
+    for _ in range(num_generate):
+        # 从已有任务中随机选几个作为示例
+        examples = random.sample(seed_tasks + generated_tasks, k=3)
+
+        prompt = f"""以下是一些任务示例：
+
+{format_examples(examples)}
+
+请生成一个新的、不同的任务，包含指令和回答："""
+
+        new_task = model.generate(prompt)
+
+        # 质量过滤
+        if quality_check(new_task):
+            generated_tasks.append(new_task)
+
+    return generated_tasks
+\end{lstlisting}
+
+代表工作：
+\begin{itemize}
+  \item \textbf{Self-Instruct}（Wang et al., 2022）：用 GPT-3 生成 52K 指令数据
+  \item \textbf{Alpaca}：用 GPT-3.5 生成 52K 数据微调 LLaMA
+  \item \textbf{Evol-Instruct}（WizardLM）：逐步增加指令复杂度
+\end{itemize}
+
+\subsection{Rejection Sampling（拒绝采样）}
+
+对同一个问题生成多个回答，只保留最好的：
+
+\begin{lstlisting}
+def rejection_sampling(model, reward_model, prompts, n_samples=16, top_k=1):
+    """
+    对每个 prompt 采样 n 个回答，保留奖励最高的 top_k 个
+    """
+    best_pairs = []
+
+    for prompt in prompts:
+        # 采样多个回答
+        responses = model.generate(prompt, num_return=n_samples, temperature=0.8)
+
+        # 用 Reward Model 打分
+        scores = [reward_model(prompt, r) for r in responses]
+
+        # 保留最好的
+        top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
+
+        for idx in top_indices:
+            best_pairs.append({
+                "prompt": prompt,
+                "response": responses[idx],
+                "score": scores[idx]
+            })
+
+    return best_pairs
+\end{lstlisting}
+
+\textbf{应用场景}：
+\begin{itemize}
+  \item LLaMA-2 的 RLHF 数据就是通过 Rejection Sampling 生成的
+  \item 每轮训练后用新模型重新采样，数据质量逐步提升
+\end{itemize}
+
+\subsection{Self-Play / 自我对弈}
+
+模型与自己对弈，生成偏好数据：
+
+\begin{lstlisting}
+def self_play_preference(model_new, model_old, prompts):
+    """
+    新旧模型各生成一个回答，用规则或 RM 判断哪个更好
+    """
+    preference_data = []
+
+    for prompt in prompts:
+        response_new = model_new.generate(prompt)
+        response_old = model_old.generate(prompt)
+
+        # 判断偏好（可以用 RM 或规则）
+        score_new = evaluate(prompt, response_new)
+        score_old = evaluate(prompt, response_old)
+
+        if score_new > score_old:
+            preference_data.append({
+                "prompt": prompt,
+                "chosen": response_new,
+                "rejected": response_old
+            })
+        else:
+            preference_data.append({
+                "prompt": prompt,
+                "chosen": response_old,
+                "rejected": response_new
+            })
+
+    return preference_data
+\end{lstlisting}
+
+\subsection{Iterative DPO / 迭代 DPO}
+
+\begin{lstlisting}[language={}]
+Round 1: SFT 模型 → DPO 训练 → 模型 v1
+Round 2: 模型 v1 生成新的偏好数据 → DPO 训练 → 模型 v2
+Round 3: 模型 v2 生成新的偏好数据 → DPO 训练 → 模型 v3
+...
+\end{lstlisting}
+
+每轮用更强的模型生成更高质量的数据，形成飞轮。
+
+\section{数据质量工程}
+
+\subsection{数据清洗}
+
+\begin{lstlisting}
+def data_quality_pipeline(dataset):
+    """数据质量清洗流水线"""
+    cleaned = []
+
+    for sample in dataset:
+        # 1. 去重（基于 n-gram 或 embedding 相似度）
+        if is_duplicate(sample, cleaned):
+            continue
+
+        # 2. 长度过滤
+        if len(sample["response"]) < 10 or len(sample["response"]) > 4096:
+            continue
+
+        # 3. 语言检测
+        if not is_target_language(sample["response"]):
+            continue
+
+        # 4. 安全过滤
+        if is_toxic(sample["response"]):
+            continue
+
+        # 5. 质量评分（用强模型打分）
+        quality_score = quality_scorer(sample)
+        if quality_score < threshold:
+            continue
+
+        sample["quality_score"] = quality_score
+        cleaned.append(sample)
+
+    return cleaned
+\end{lstlisting}
+
+\subsection{数据配比（Data Mixture）}
+
+不同类型的数据需要合理配比：
+
+\begin{lstlisting}
+data_mixture = {
+    "general_chat": 0.30,      # 通用对话
+    "math_reasoning": 0.15,    # 数学推理
+    "code_generation": 0.15,   # 代码生成
+    "creative_writing": 0.10,  # 创意写作
+    "knowledge_qa": 0.10,      # 知识问答
+    "instruction_following": 0.10,  # 指令遵循
+    "safety": 0.05,            # 安全对齐
+    "multilingual": 0.05,      # 多语言
+}
+\end{lstlisting}
+
+配比的原则：
+\begin{itemize}
+  \item 弱项多给数据，强项少给
+  \item 安全数据不能太少（否则模型不安全）
+  \item 需要实验调优
+\end{itemize}
+
+\subsection{数据多样性}
+
+\begin{lstlisting}
+def ensure_diversity(dataset, target_size):
+    """确保数据集的多样性"""
+    # 1. 按任务类型分层采样
+    by_type = group_by_task_type(dataset)
+    sampled = []
+    for task_type, samples in by_type.items():
+        n = int(target_size * data_mixture[task_type])
+        sampled.extend(random.sample(samples, min(n, len(samples))))
+
+    # 2. 按难度分层
+    easy = [s for s in sampled if s["difficulty"] == "easy"]
+    medium = [s for s in sampled if s["difficulty"] == "medium"]
+    hard = [s for s in sampled if s["difficulty"] == "hard"]
+
+    # 3. 去除过于相似的样本（基于 embedding 聚类）
+    sampled = deduplicate_by_embedding(sampled, threshold=0.95)
+
+    return sampled
+\end{lstlisting}
+
+\section{完整的后训练 Pipeline}
+
+\subsection{工业级后训练流程}
+
+\begin{lstlisting}[language={}]
+预训练模型 (Base)
+    │
+    ├── Stage 1: SFT
+    │   ├── 数据: 高质量指令数据 (10K-1M)
+    │   ├── 方法: 全量微调 或 LoRA
+    │   └── 输出: SFT 模型
+    │
+    ├── Stage 2: Reward Model 训练
+    │   ├── 数据: 人工偏好标注 (50K-500K)
+    │   ├── 方法: Bradley-Terry 模型
+    │   └── 输出: Reward Model
+    │
+    ├── Stage 3: RL 对齐 (PPO / GRPO / DPO)
+    │   ├── 数据: RM 打分 或 偏好数据
+    │   ├── 方法: 选择合适的 RL 算法
+    │   └── 输出: 对齐模型 v1
+    │
+    ├── Stage 4: 数据飞轮迭代
+    │   ├── 用 v1 生成新数据
+    │   ├── Rejection Sampling 筛选
+    │   ├── 重新训练 → v2
+    │   └── 重复 2-5 轮
+    │
+    └── Stage 5: 安全对齐
+        ├── Red-teaming（红队测试）
+        ├── 安全数据微调
+        └── 输出: 最终模型
+\end{lstlisting}
+
+\subsection{DeepSeek 的后训练流程（参考）}
+
+\begin{lstlisting}[language={}]
+DeepSeek-V3 Base
+    ↓
+SFT (1.5M 高质量样本)
+    ↓
+GRPO (数学/代码用规则奖励，通用用 RM)
+    ↓
+迭代: 用新模型生成数据 → 筛选 → 重新训练
+    ↓
+DeepSeek-V3 Chat
+\end{lstlisting}
+
+\subsection{LLaMA-2 的后训练流程（参考）}
+
+\begin{lstlisting}[language={}]
+LLaMA-2 Base
+    ↓
+SFT (27,540 高质量标注)
+    ↓
+RLHF:
+  - 训练 Reward Model (1M+ 偏好标注)
+  - Rejection Sampling (每轮采样最好的回答)
+  - PPO 训练
+    ↓
+迭代 5 轮 (RLHF-V1 → V2 → V3 → V4 → V5)
+    ↓
+LLaMA-2 Chat
+\end{lstlisting}
+
+\section{工程实践要点}
+
+\subsection{训练框架选择}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+框架 & 特点 & 适用场景 \\
+\midrule
+\textbf{DeepSpeed} & 微软，ZeRO 优化，分布式训练 & 大规模预训练/SFT \\
+\textbf{FSDP} & PyTorch 原生，全分片数据并行 & 中大规模训练 \\
+\textbf{Megatron-LM} & NVIDIA，张量/流水线并行 & 超大规模预训练 \\
+\textbf{TRL} & HuggingFace，SFT/DPO/PPO 一站式 & 后训练（推荐入门） \\
+\textbf{OpenRLHF} & 开源 RLHF 框架 & PPO/GRPO 训练 \\
+\textbf{LLaMA-Factory} & 中文社区，低代码微调 & 快速实验 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{分布式训练策略}
+
+\begin{lstlisting}[language={}]
+数据并行 (Data Parallel):
+  每张卡一份完整模型，不同卡处理不同数据
+  适用: 模型能放进单卡
+
+ZeRO (Zero Redundancy Optimizer):
+  Stage 1: 分片优化器状态
+  Stage 2: + 分片梯度
+  Stage 3: + 分片模型参数
+  适用: 模型放不进单卡
+
+张量并行 (Tensor Parallel):
+  将单个矩阵运算分到多张卡
+  适用: 单层参数太大
+
+流水线并行 (Pipeline Parallel):
+  不同层放在不同卡上
+  适用: 层数太多
+\end{lstlisting}
+
+\subsection{混合精度训练}
+
+\begin{lstlisting}
+# BF16 混合精度（推荐）
+from torch.cuda.amp import autocast
+
+with autocast(dtype=torch.bfloat16):
+    outputs = model(input_ids)
+    loss = compute_loss(outputs, labels)
+
+# 为什么用 BF16 而不是 FP16？
+# BF16: 指数位 8 bit，尾数位 7 bit → 范围大，精度低
+# FP16: 指数位 5 bit，尾数位 10 bit → 范围小，精度高
+# LLM 训练中数值范围更重要 → BF16 更稳定
+\end{lstlisting}
+
+\subsection{训练监控}
+
+关键指标：
+
+\begin{lstlisting}
+# 训练过程中需要监控的指标
+metrics = {
+    # 基础指标
+    "train_loss": ...,
+    "eval_loss": ...,
+    "learning_rate": ...,
+    "grad_norm": ...,
+
+    # RL 特有指标
+    "reward_mean": ...,          # 平均奖励（应该上升）
+    "reward_std": ...,           # 奖励方差
+    "kl_divergence": ...,        # KL 散度（不应该太大）
+    "entropy": ...,              # 策略熵（不应该坍缩到 0）
+    "clip_fraction": ...,        # 被裁剪的比例
+
+    # 生成质量指标
+    "response_length": ...,      # 平均回答长度
+    "win_rate_vs_sft": ...,      # 对比 SFT 模型的胜率
+}
+\end{lstlisting}
+
+推荐工具：
+\begin{itemize}
+  \item \textbf{Weights \& Biases (wandb)}：实验跟踪
+  \item \textbf{TensorBoard}：基础可视化
+\end{itemize}
+
+\subsection{评估（Evaluation）}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+评估基准 & 评估能力 & 说明 \\
+\midrule
+MMLU & 知识广度 & 57 个学科的选择题 \\
+GSM8K & 数学推理 & 小学数学应用题 \\
+HumanEval & 代码生成 & Python 编程题 \\
+MT-Bench & 对话质量 & GPT-4 打分的多轮对话 \\
+AlpacaEval & 指令遵循 & 对比 GPT-4 的胜率 \\
+MATH & 高等数学 & 竞赛级数学题 \\
+IFEval & 指令遵循 & 精确的指令遵循测试 \\
+Arena-Hard & 综合能力 & 模拟 Chatbot Arena \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{lstlisting}
+# 使用 lm-evaluation-harness 评估
+# pip install lm-eval
+
+# 命令行评估
+# lm_eval --model hf --model_args pretrained=your_model --tasks mmlu,gsm8k,humaneval --batch_size 8
+\end{lstlisting}
+
+\section{从零到一的实战路线}
+
+\subsection{入门路线（单卡 24GB）}
+
+\begin{lstlisting}[language={}]
+1. 选择基座模型: Qwen-2.5-7B 或 LLaMA-3.1-8B
+2. QLoRA SFT: 用 Alpaca 数据集微调
+3. DPO 对齐: 用 UltraFeedback 数据集
+4. 评估: MMLU, GSM8K
+5. 部署: vLLM 或 Ollama
+\end{lstlisting}
+
+\subsection{进阶路线（多卡）}
+
+\begin{lstlisting}[language={}]
+1. 全量 SFT: 用更大更好的数据集
+2. 训练 Reward Model
+3. GRPO 训练（数学/代码任务）
+4. 数据飞轮: Rejection Sampling → 迭代训练
+5. 全面评估 + 安全测试
+\end{lstlisting}
+
+\subsection{推荐的实践项目}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+项目 & 难度 & 学到什么 \\
+\midrule
+LoRA 微调一个 Chat 模型 & 入门 & SFT 流程、数据格式 \\
+训练一个数学推理模型 & 中等 & GRPO、Reward 设计 \\
+搭建 RAG 问答系统 & 中等 & 检索、Embedding、工程 \\
+复现 DPO 论文 & 中等 & 偏好学习、对齐 \\
+实现完整的 RLHF Pipeline & 高级 & PPO、RM、工程全流程 \\
+数据飞轮迭代优化 & 高级 & 数据工程、迭代训练 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{什么是数据飞轮？为什么重要？} \\
+    $\to$ 模型生成数据 $\to$ 筛选 $\to$ 训练更好的模型 $\to$ 循环；突破人工标注瓶颈
+
+  \item \textbf{Rejection Sampling 是什么？} \\
+    $\to$ 对同一问题采样多个回答，用 RM 筛选最好的作为训练数据
+
+  \item \textbf{后训练的完整流程是什么？} \\
+    $\to$ SFT $\to$ RM 训练 $\to$ RL 对齐（PPO/GRPO/DPO）$\to$ 数据飞轮迭代 $\to$ 安全对齐
+
+  \item \textbf{数据配比怎么确定？} \\
+    $\to$ 根据模型弱项多给数据，安全数据不能少，需要实验调优
+
+  \item \textbf{如何评估 LLM 的质量？} \\
+    $\to$ 多维度评估：MMLU（知识）、GSM8K（数学）、HumanEval（代码）、MT-Bench（对话）
+
+  \item \textbf{BF16 和 FP16 的区别？为什么 LLM 训练用 BF16？} \\
+    $\to$ BF16 数值范围更大，训练更稳定；FP16 精度更高但容易溢出
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 用 LLaMA-Factory 或 TRL 完成一次完整的 SFT + DPO 训练
+  \item 实现 Rejection Sampling，用 RM 筛选最佳回答
+  \item 搭建一个简单的数据飞轮：模型生成 $\to$ 筛选 $\to$ 重新训练
+  \item 用 wandb 监控训练过程中的关键指标
+  \item 用 lm-evaluation-harness 评估你训练的模型
+  \item 对比不同数据配比对模型能力的影响
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

@@ -1,0 +1,347 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{2.4 多模态大模型 MLLM 详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{什么是多模态大模型？}
+
+\textbf{MLLM（Multimodal Large Language Model）}：能同时理解和生成多种模态（文本、图像、音频、视频）的大语言模型。
+
+\begin{lstlisting}[language={}]
+传统 LLM:   文本 -> 文本
+MLLM:      文本 + 图像 + 音频 + 视频 -> 文本（+ 图像）
+\end{lstlisting}
+
+代表模型：GPT-4V/4o, LLaVA, Qwen-VL, InternVL, DeepSeek-VL
+
+\section{MLLM 的核心架构}
+
+\subsection{三大组件}
+
+\begin{lstlisting}[language={}]
++----------------+     +----------------+     +----------------+
+|  视觉编码器     | --> |  模态对齐模块    | --> |    LLM         |
+| (Vision        |     | (Projector/    |     | (Language      |
+|  Encoder)      |     |  Connector)    |     |  Model)        |
++----------------+     +----------------+     +----------------+
+     图像输入              桥梁                文本生成
+\end{lstlisting}
+
+\subsection{视觉编码器（Vision Encoder）}
+
+将图像转换为特征向量序列。
+
+主流选择：
+
+\begin{tabular}{lll}
+\toprule
+\textbf{模型} & \textbf{来源} & \textbf{特点} \\
+\midrule
+\textbf{CLIP ViT-L/14} & OpenAI & 最常用，图文对齐预训练 \\
+SigLIP & Google & CLIP 的改进版 \\
+EVA-CLIP & BAAI & 更大更强的 CLIP \\
+InternViT & 上海AI Lab & 专为多模态设计 \\
+\bottomrule
+\end{tabular}
+
+\vspace{1em}
+ViT（Vision Transformer）的工作方式：
+
+\begin{lstlisting}[language={}]
+图像 (224x224)
+    |
+分割为 patch (14x14 的 patch -> 16x16 = 256 个 patch)
+    |
+每个 patch 线性投影为向量
+    |
+加上位置编码
+    |
+通过 Transformer Encoder
+    |
+输出: 256 个视觉 token (每个 1024 维)
+\end{lstlisting}
+
+\begin{lstlisting}
+# 伪代码
+class ViT(nn.Module):
+    def __init__(self, image_size=224, patch_size=14, dim=1024):
+        self.patch_embed = nn.Conv2d(3, dim, kernel_size=patch_size, stride=patch_size)
+        self.pos_embed = nn.Parameter(torch.randn(1, (image_size//patch_size)**2, dim))
+        self.transformer = TransformerEncoder(...)
+
+    def forward(self, image):
+        # image: (B, 3, 224, 224)
+        patches = self.patch_embed(image)  # (B, dim, 16, 16)
+        patches = patches.flatten(2).transpose(1, 2)  # (B, 256, dim)
+        patches = patches + self.pos_embed
+        return self.transformer(patches)  # (B, 256, dim)
+\end{lstlisting}
+
+\subsection{模态对齐模块（Projector / Connector）}
+
+\textbf{核心问题}：视觉编码器的输出维度和 LLM 的输入维度不同，需要"翻译"。
+
+常见方案：
+
+\subsubsection{方案一：线性投影（最简单）}
+
+\begin{lstlisting}
+class LinearProjector(nn.Module):
+    def __init__(self, vision_dim, llm_dim):
+        super().__init__()
+        self.proj = nn.Linear(vision_dim, llm_dim)
+
+    def forward(self, vision_features):
+        return self.proj(vision_features)
+\end{lstlisting}
+
+使用模型：LLaVA-1.0
+
+\subsubsection{方案二：MLP 投影}
+
+\begin{lstlisting}
+class MLPProjector(nn.Module):
+    def __init__(self, vision_dim, llm_dim):
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Linear(vision_dim, llm_dim),
+            nn.GELU(),
+            nn.Linear(llm_dim, llm_dim),
+        )
+
+    def forward(self, vision_features):
+        return self.proj(vision_features)
+\end{lstlisting}
+
+使用模型：\textbf{LLaVA-1.5}（效果比线性投影好）
+
+\subsubsection{方案三：Q-Former（交叉注意力）}
+
+\begin{lstlisting}[language={}]
+可学习的 Query tokens
+    |
+Cross-Attention（Query 关注视觉特征）
+    |
+输出固定数量的视觉 token
+\end{lstlisting}
+
+使用模型：BLIP-2, InstructBLIP
+
+优势：可以压缩视觉 token 数量（如 256 $\to$ 32），减少 LLM 的计算量。
+
+\subsubsection{方案四：Perceiver Resampler}
+
+类似 Q-Former，用可学习的 latent tokens 通过交叉注意力提取视觉信息。
+
+使用模型：Flamingo, Qwen-VL
+
+\subsection{各方案对比}
+
+\begin{tabular}{lllll}
+\toprule
+\textbf{方案} & \textbf{复杂度} & \textbf{视觉 token 数} & \textbf{效果} & \textbf{代表模型} \\
+\midrule
+线性投影 & 最低 & 不变（256） & 一般 & LLaVA-1.0 \\
+\textbf{MLP} & 低 & 不变（256） & \textbf{好} & \textbf{LLaVA-1.5} \\
+Q-Former & 高 & 可压缩（32--64） & 好 & BLIP-2 \\
+Resampler & 中 & 可压缩 & 好 & Qwen-VL \\
+\bottomrule
+\end{tabular}
+
+\section{MLLM 的训练流程}
+
+\subsection{典型三阶段训练（以 LLaVA 为例）}
+
+\subsubsection{阶段一：预训练对齐（Feature Alignment）}
+
+\begin{lstlisting}[language={}]
+目标: 让 Projector 学会将视觉特征"翻译"为 LLM 能理解的表示
+数据: 图文对（如 CC3M, 595K 图文对）
+冻结: Vision Encoder + LLM
+训练: 只训练 Projector
+任务: 图像描述（给图生文）
+\end{lstlisting}
+
+\subsubsection{阶段二：指令微调（Visual Instruction Tuning）}
+
+\begin{lstlisting}[language={}]
+目标: 让模型学会遵循多模态指令
+数据: 多模态指令数据（如 LLaVA-Instruct-150K）
+冻结: Vision Encoder
+训练: Projector + LLM（或 LoRA）
+任务: 视觉问答、图像描述、推理等
+\end{lstlisting}
+
+\subsubsection{阶段三（可选）：高质量数据微调}
+
+\begin{lstlisting}[language={}]
+用更高质量的数据进一步提升
+\end{lstlisting}
+
+\subsection{数据格式}
+
+\begin{lstlisting}[language={}]
+{
+    "image": "path/to/image.jpg",
+    "conversations": [
+        {
+            "from": "human",
+            "value": "<image>\n请描述这张图片中的内容。"
+        },
+        {
+            "from": "gpt",
+            "value": "这张图片展示了一只橘色的猫坐在窗台上..."
+        }
+    ]
+}
+\end{lstlisting}
+
+\texttt{<image>} 是特殊标记，在模型内部会被替换为视觉 token。
+
+\section{动态分辨率处理}
+
+\subsection{问题}
+
+固定分辨率（如 $224\times224$）会丢失细节。高分辨率图像需要特殊处理。
+
+\subsection{解决方案}
+
+\textbf{动态分辨率 / 任意分辨率}：
+
+\begin{lstlisting}[language={}]
+高分辨率图像 (1344x896)
+    |
+分割为多个子图 (如 6 个 448x448 的 tile)
+    |
+每个子图独立通过 Vision Encoder
+    |
+拼接所有子图的视觉 token
+    |
+输入 LLM
+\end{lstlisting}
+
+使用模型：LLaVA-NeXT, InternVL, Qwen-VL2
+
+代价：视觉 token 数量大幅增加（$256 \times 6 = 1536$ 个 token）。
+
+\section{多模态中的 RoPE 改进}
+
+\subsection{问题}
+
+图像 patch 是 2D 排列的，但标准 RoPE 只编码 1D 位置。
+
+\subsection{2D RoPE}
+
+\begin{lstlisting}
+# 将 head_dim 分成两半
+# 前半部分: 编码 patch 的行位置 (row)
+# 后半部分: 编码 patch 的列位置 (col)
+
+def rope_2d(q, k, patch_rows, patch_cols):
+    half_dim = q.shape[-1] // 2
+
+    # 行位置编码
+    row_freqs = compute_freqs(patch_rows, half_dim)
+    # 列位置编码
+    col_freqs = compute_freqs(patch_cols, half_dim)
+
+    # 拼接
+    freqs = torch.cat([row_freqs, col_freqs], dim=-1)
+
+    q_rotated = apply_rotary(q, freqs)
+    k_rotated = apply_rotary(k, freqs)
+    return q_rotated, k_rotated
+\end{lstlisting}
+
+\subsection{3D RoPE（视频）}
+
+\begin{lstlisting}[language={}]
+维度分三份: (time, row, col)
+用于视频理解模型
+\end{lstlisting}
+
+\section{主流 MLLM 架构对比}
+
+\begin{tabular}{lllll}
+\toprule
+\textbf{模型} & \textbf{Vision Encoder} & \textbf{Projector} & \textbf{LLM} & \textbf{特点} \\
+\midrule
+LLaVA-1.5 & CLIP ViT-L & MLP & Vicuna-7B/13B & 简洁高效 \\
+Qwen-VL & ViT-bigG & Resampler & Qwen-7B & 支持中文 \\
+InternVL-2 & InternViT-6B & MLP & InternLM2 & 视觉编码器大 \\
+DeepSeek-VL & SigLIP & MLP & DeepSeek & 混合分辨率 \\
+GPT-4V & 未公开 & 未公开 & GPT-4 & 商用最强 \\
+\bottomrule
+\end{tabular}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{MLLM 的三大组件是什么？} \\
+    $\to$ 视觉编码器、模态对齐模块（Projector）、LLM
+
+  \item \textbf{模态对齐的作用是什么？有哪些方案？} \\
+    $\to$ 将视觉特征映射到 LLM 的语义空间；线性投影、MLP、Q-Former、Resampler
+
+  \item \textbf{LLaVA 的训练分几个阶段？} \\
+    $\to$ 两阶段：预训练对齐（只训练 Projector）+ 指令微调（训练 Projector + LLM）
+
+  \item \textbf{如何处理高分辨率图像？} \\
+    $\to$ 动态分辨率：将图像切分为多个 tile，分别编码后拼接
+
+  \item \textbf{多模态中 RoPE 怎么改进？} \\
+    $\to$ 2D/3D RoPE：将维度分组，分别编码不同空间维度的位置
+
+  \item \textbf{视觉 token 数量对模型有什么影响？} \\
+    $\to$ 更多 token = 更多细节，但计算量和显存也更大
+\end{enumerate}
+\end{interviewbox}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 阅读 LLaVA 的代码，理解图像如何被处理为 token
+  \item 用 LLaVA 或 Qwen-VL 做一个简单的图像问答 demo
+  \item 实现一个简单的 MLP Projector
+  \item 对比不同分辨率输入对模型效果的影响
+  \item 了解视频理解模型（如 Video-LLaVA）的架构
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

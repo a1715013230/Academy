@@ -1,0 +1,296 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][\text{面试高频问题}]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][\text{动手练习}]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.1 Attention 机制详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{为什么需要 Attention？}
+
+在 Attention 出现之前，序列建模主要依赖 RNN/LSTM。它们的核心问题：
+\begin{itemize}
+  \item \textbf{长距离依赖衰减}：信息在传递过程中逐步丢失
+  \item \textbf{无法并行计算}：必须按时间步顺序处理
+  \item \textbf{梯度消失/爆炸}：反向传播路径过长
+\end{itemize}
+
+Attention 的核心思想：\textbf{让模型直接"看到"序列中任意位置的信息，不需要逐步传递}。
+
+\section{Scaled Dot-Product Attention}
+
+\subsection{核心公式}
+
+\[
+\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) V
+\]
+
+\subsection{逐步拆解}
+
+\textbf{Step 1: 生成 Q, K, V}
+
+输入序列 $X \in \mathbb{R}^{n \times d}$（n 个 token，每个 d 维），通过三个线性变换：
+
+\begin{lstlisting}[language={}]
+Q = X @ W_Q    # Query: "我在找什么？"
+K = X @ W_K    # Key:   "我有什么？"
+V = X @ W_V    # Value: "我的实际内容是什么？"
+\end{lstlisting}
+
+直觉类比：
+\begin{itemize}
+  \item \textbf{Q（查询）}：你在图书馆想找一本关于"机器学习"的书
+  \item \textbf{K（键）}：每本书封面上的标签/关键词
+  \item \textbf{V（值）}：书的实际内容
+\end{itemize}
+
+\textbf{Step 2: 计算注意力分数}
+
+\begin{lstlisting}
+scores = Q @ K.T  # shape: (n, n)
+# scores[i][j] = 第 i 个 token 对第 j 个 token 的"关注程度"
+\end{lstlisting}
+
+\textbf{Step 3: 缩放（Scale）}
+
+\begin{lstlisting}
+scores = scores / sqrt(d_k)
+\end{lstlisting}
+
+为什么要除以 $\sqrt{d_k}$？
+\begin{itemize}
+  \item 当 $d_k$ 很大时，$QK^T$ 的值会很大
+  \item softmax 对大数值非常敏感，会趋向 one-hot（梯度接近 0）
+  \item 除以 $\sqrt{d_k}$ 让方差回到 1，保持 softmax 的有效梯度
+\end{itemize}
+
+\textbf{数学证明}：假设 Q 和 K 的每个元素独立同分布，均值 0，方差 1：
+\[
+\text{Var}(q \cdot k) = \sum_{i=1}^{d_k} \text{Var}(q_i \cdot k_i) = d_k
+\]
+除以 $\sqrt{d_k}$ 后方差变为 1。
+
+\textbf{Step 4: Softmax 归一化}
+
+\begin{lstlisting}
+weights = softmax(scores, dim=-1)  # 每行和为 1
+\end{lstlisting}
+
+\textbf{Step 5: 加权求和}
+
+\begin{lstlisting}
+output = weights @ V  # 用注意力权重对 V 加权
+\end{lstlisting}
+
+\subsection{PyTorch 实现}
+
+\begin{lstlisting}
+import torch
+import torch.nn as nn
+import math
+
+def scaled_dot_product_attention(Q, K, V, mask=None):
+    """
+    Q, K, V: (batch, seq_len, d_k)
+    mask: (batch, 1, seq_len) 或 (batch, seq_len, seq_len)
+    """
+    d_k = Q.size(-1)
+
+    # (batch, seq_len, seq_len)
+    scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(d_k)
+
+    if mask is not None:
+        scores = scores.masked_fill(mask == 0, float('-inf'))
+
+    weights = torch.softmax(scores, dim=-1)
+    output = torch.matmul(weights, V)
+
+    return output, weights
+\end{lstlisting}
+
+\section{Self-Attention vs Cross-Attention}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llll}
+\toprule
+类型 & Q 来源 & K, V 来源 & 用途 \\
+\midrule
+\textbf{Self-Attention} & 自身序列 & 自身序列 & Encoder/Decoder 内部 \\
+\textbf{Cross-Attention} & Decoder & Encoder 输出 & Encoder-Decoder 交互 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+在 \textbf{Decoder-only LLM}（如 GPT、LLaMA）中，只使用 \textbf{Causal Self-Attention}（带因果掩码的自注意力）。
+
+\section{Causal Mask（因果掩码）}
+
+LLM 是自回归模型：生成第 $t$ 个 token 时，只能看到前 $t-1$ 个 token。
+
+\begin{lstlisting}
+# 下三角掩码
+# 1 = 可以看到, 0 = 不能看到
+mask = torch.tril(torch.ones(seq_len, seq_len))
+
+# 示例 (seq_len=4):
+# [[1, 0, 0, 0],
+#  [1, 1, 0, 0],
+#  [1, 1, 1, 0],
+#  [1, 1, 1, 1]]
+\end{lstlisting}
+
+\section{Attention 的计算复杂度}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+操作 & 时间复杂度 & 空间复杂度 \\
+\midrule
+$QK^T$ 计算 & $O(n^2 d)$ & $O(n^2)$ \\
+Softmax & $O(n^2)$ & $O(n^2)$ \\
+加权求和 & $O(n^2 d)$ & $O(nd)$ \\
+\textbf{总计} & $O(n^2 d)$ & $O(n^2)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+这就是为什么 LLM 的上下文长度受限——$n^2$ 的复杂度在长序列时非常昂贵。
+
+\section{KV Cache}
+
+\subsection{问题}
+
+自回归生成时，每生成一个新 token 都要重新计算所有之前 token 的 K 和 V，造成大量重复计算。
+
+\subsection{解决方案}
+
+缓存之前计算过的 K 和 V：
+
+\begin{lstlisting}
+class CachedAttention:
+    def __init__(self):
+        self.k_cache = None  # 缓存历史 K
+        self.v_cache = None  # 缓存历史 V
+
+    def forward(self, q, k, v):
+        if self.k_cache is not None:
+            k = torch.cat([self.k_cache, k], dim=1)
+            v = torch.cat([self.v_cache, v], dim=1)
+
+        self.k_cache = k
+        self.v_cache = v
+
+        # 只需要计算新 token 的 Q 与所有 K 的注意力
+        return scaled_dot_product_attention(q, k, v)
+\end{lstlisting}
+
+\subsection{KV Cache 的显存占用}
+
+\begin{lstlisting}[language={}]
+KV Cache 大小 = 2 × num_layers × num_heads × seq_len × head_dim × dtype_size
+\end{lstlisting}
+
+例如 LLaMA-7B（32层, 32头, head\_dim=128, fp16）：
+\begin{itemize}
+  \item 序列长度 2048: 2 $\times$ 32 $\times$ 32 $\times$ 2048 $\times$ 128 $\times$ 2B = \textbf{1 GB}
+  \item 序列长度 128K: \textbf{64 GB} ——这就是长上下文的显存瓶颈
+\end{itemize}
+
+\section{FlashAttention}
+
+\subsection{核心思想}
+
+标准 Attention 的瓶颈不在计算，而在\textbf{显存读写（IO）}。FlashAttention 通过分块计算（tiling），避免将完整的 $n \times n$ 注意力矩阵写入 HBM（高带宽显存）。
+
+\subsection{关键技术}
+
+\begin{enumerate}
+  \item \textbf{分块（Tiling）}：将 Q, K, V 分成小块，在 SRAM（片上缓存）中完成计算
+  \item \textbf{在线 Softmax}：不需要完整的一行来计算 softmax，可以增量更新
+  \item \textbf{重计算（Recomputation）}：反向传播时重新计算注意力矩阵，而不是存储它
+\end{enumerate}
+
+\subsection{效果}
+
+\begin{itemize}
+  \item 显存从 $O(n^2)$ 降到 $O(n)$
+  \item 速度提升 2-4x（减少 HBM 访问）
+  \item 已成为所有主流 LLM 训练/推理的标配
+\end{itemize}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{为什么 Attention 要除以 $\sqrt{d_k}$？}
+
+  $\to$ 防止点积过大导致 softmax 梯度消失
+
+  \item \textbf{Self-Attention 和 Cross-Attention 的区别？}
+
+  $\to$ Q/K/V 的来源不同
+
+  \item \textbf{KV Cache 是什么？为什么需要？}
+
+  $\to$ 缓存历史 K/V 避免重复计算，是推理加速的关键
+
+  \item \textbf{FlashAttention 的核心思想？}
+
+  $\to$ 分块计算减少显存 IO，不是减少计算量
+
+  \item \textbf{Attention 的复杂度是多少？有什么方法降低？}
+
+  $\to$ $O(n^2d)$；FlashAttention（IO优化）、线性Attention（算法优化）、稀疏Attention
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 从零实现 Scaled Dot-Product Attention（不用 PyTorch 内置）
+  \item 实现带 Causal Mask 的 Attention
+  \item 实现简单的 KV Cache
+  \item 阅读 FlashAttention 论文的 Algorithm 1
+  \item 用 \texttt{torch.nn.functional.scaled\_dot\_product\_attention} 对比自己的实现
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

@@ -1,0 +1,17 @@
+# QuantOwl eval config template
+
+project_name: QuantOwl
+in_domain_eval:
+  - tabmwp
+ood_eval:
+  - wikitablequestions
+  - tablebench
+core_metrics:
+  - final_accuracy
+  - tool_necessity_rate
+  - selection_quality
+  - over_reliance_rate
+  - execution_success_rate
+  - avg_tool_calls_per_sample
+  - cost_accuracy_pareto
+  - hack_percent

@@ -1,0 +1,344 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{2.1 Tokenization 详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{什么是 Tokenization？}
+
+Tokenization 是将原始文本转换为模型可处理的\textbf{整数序列}的过程。
+
+\begin{lstlisting}[language={}]
+"Hello, world!" -> [15496, 11, 995, 0] -> Embedding -> 模型输入
+\end{lstlisting}
+
+LLM 不直接处理字符或单词，而是处理 \textbf{token}——介于字符和单词之间的子词单元。
+
+\section{为什么不直接用字符或单词？}
+
+\subsection{字符级（Character-level）}
+
+\begin{lstlisting}[language={}]
+"Hello" -> ['H', 'e', 'l', 'l', 'o'] -> [72, 101, 108, 108, 111]
+\end{lstlisting}
+
+\begin{tabular}{ll}
+\toprule
+\textbf{优点} & \textbf{缺点} \\
+\midrule
+词表极小（\textasciitilde 256） & 序列太长（一个词变成多个 token） \\
+无 OOV 问题 & 模型难以学习词级语义 \\
+\bottomrule
+\end{tabular}
+
+\subsection{单词级（Word-level）}
+
+\begin{lstlisting}[language={}]
+"Hello" -> ['Hello'] -> [15496]
+\end{lstlisting}
+
+\begin{tabular}{ll}
+\toprule
+\textbf{优点} & \textbf{缺点} \\
+\midrule
+语义清晰 & 词表巨大（几十万） \\
+序列短 & OOV（未登录词）问题严重 \\
+ & 无法处理新词、拼写错误 \\
+\bottomrule
+\end{tabular}
+
+\subsection{子词级（Subword-level）—— 现代 LLM 的选择}
+
+\begin{lstlisting}[language={}]
+"unhappiness" -> ["un", "happiness"]  或  ["un", "happ", "iness"]
+\end{lstlisting}
+
+平衡了词表大小和序列长度，是所有现代 LLM 的标准选择。
+
+\section{BPE（Byte Pair Encoding）}
+
+\subsection{核心思想}
+
+从字符开始，反复合并最频繁出现的相邻 token 对，直到达到目标词表大小。
+
+\subsection{训练过程}
+
+\begin{lstlisting}[language={}]
+语料: "low low low low low lower lower newest newest newest widest"
+
+初始词表: 所有单字符 {'l', 'o', 'w', 'e', 'r', 'n', 's', 't', 'i', 'd', ' ', ...}
+
+第 1 轮: 最频繁的对是 ('l', 'o') -> 合并为 'lo'
+第 2 轮: 最频繁的对是 ('lo', 'w') -> 合并为 'low'
+第 3 轮: 最频繁的对是 ('e', 's') -> 合并为 'es'
+第 4 轮: 最频繁的对是 ('es', 't') -> 合并为 'est'
+第 5 轮: 最频繁的对是 ('n', 'e') -> 合并为 'ne'
+第 6 轮: 最频繁的对是 ('ne', 'w') -> 合并为 'new'
+第 7 轮: 最频繁的对是 ('new', 'est') -> 合并为 'newest'
+...
+\end{lstlisting}
+
+\subsection{编码过程（推理时）}
+
+按照训练时的合并顺序，贪心地应用合并规则：
+
+\begin{lstlisting}
+def bpe_encode(text, merges):
+    """
+    merges: 训练得到的合并规则列表，按优先级排序
+    """
+    tokens = list(text)  # 初始化为字符列表
+
+    for merge_pair in merges:
+        i = 0
+        new_tokens = []
+        while i < len(tokens):
+            if i < len(tokens) - 1 and (tokens[i], tokens[i+1]) == merge_pair:
+                new_tokens.append(tokens[i] + tokens[i+1])
+                i += 2
+            else:
+                new_tokens.append(tokens[i])
+                i += 1
+        tokens = new_tokens
+
+    return tokens
+\end{lstlisting}
+
+\subsection{使用模型}
+
+GPT-2, GPT-3, GPT-4（OpenAI 的 tiktoken）
+
+\section{Byte-level BPE}
+
+\subsection{改进}
+
+标准 BPE 从 Unicode 字符开始，可能遇到未知字符。Byte-level BPE 从\textbf{字节（0--255）}开始：
+
+\begin{lstlisting}[language={}]
+任何文本 -> UTF-8 字节序列 -> BPE
+
+优势: 基础词表只有 256 个字节，可以表示任何语言的任何字符
+\end{lstlisting}
+
+\subsection{这就是为什么 LLM 能处理任何语言}
+
+即使训练数据中没有某种语言，模型至少可以在字节级别处理它（虽然效率低——一个中文字符可能变成 3 个 token）。
+
+\section{WordPiece}
+
+\subsection{核心思想}
+
+与 BPE 类似，但合并标准不同：
+
+\begin{itemize}
+  \item \textbf{BPE}：合并出现频率最高的 pair
+  \item \textbf{WordPiece}：合并使语言模型似然提升最大的 pair
+\end{itemize}
+
+\[
+\text{score}(a, b) = \frac{\text{freq}(ab)}{\text{freq}(a) \times \text{freq}(b)}
+\]
+
+\subsection{特殊标记}
+
+WordPiece 用 \texttt{\#\#} 前缀标记非词首的子词：
+
+\begin{lstlisting}[language={}]
+"unhappiness" -> ["un", "##happ", "##iness"]
+\end{lstlisting}
+
+\textbf{使用模型}：BERT, DistilBERT
+
+\section{SentencePiece / Unigram}
+
+\subsection{SentencePiece}
+
+Google 开发的与语言无关的 tokenizer 框架：
+\begin{itemize}
+  \item 直接处理原始文本（不需要预分词）
+  \item 支持 BPE 和 Unigram 两种算法
+  \item 将空格也视为普通字符（用 \texttt{▁} 表示词首）
+\end{itemize}
+
+\begin{lstlisting}[language={}]
+"Hello world" -> ["▁Hello", "▁world"]
+"机器学习" -> ["▁", "机器", "学习"]
+\end{lstlisting}
+
+\subsection{Unigram 算法}
+
+与 BPE 相反的方向：
+\begin{itemize}
+  \item \textbf{BPE}：从小到大，逐步合并
+  \item \textbf{Unigram}：从大到小，逐步删除
+\end{itemize}
+
+\begin{lstlisting}[language={}]
+1. 初始化一个很大的候选词表
+2. 计算每个 token 的概率（Unigram 语言模型）
+3. 删除对整体似然影响最小的 token
+4. 重复直到达到目标词表大小
+\end{lstlisting}
+
+\textbf{使用模型}：\textbf{LLaMA, Qwen, DeepSeek}（通过 SentencePiece）
+
+\section{Tokenizer 的实际使用}
+
+\subsection{HuggingFace Tokenizers}
+
+\begin{lstlisting}
+from transformers import AutoTokenizer
+
+# 加载预训练 tokenizer
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b")
+
+# 编码
+text = "Hello, how are you?"
+tokens = tokenizer.encode(text)
+print(tokens)  # [1, 15043, 29892, 920, 526, 366, 29973]
+
+# 查看 token 文本
+print(tokenizer.convert_ids_to_tokens(tokens))
+# ['<s>', '▁Hello', ',', '▁how', '▁are', '▁you', '?']
+
+# 解码
+print(tokenizer.decode(tokens))  # "<s> Hello, how are you?"
+\end{lstlisting}
+
+\subsection{特殊 Token}
+
+\begin{tabular}{lll}
+\toprule
+\textbf{Token} & \textbf{含义} & \textbf{示例} \\
+\midrule
+\texttt{<s>} / \texttt{<bos>} & 序列开始 & 每个输入的开头 \\
+\texttt{</s>} / \texttt{<eos>} & 序列结束 & 生成停止信号 \\
+\texttt{<pad>} & 填充 & batch 中对齐长度 \\
+\texttt{<unk>} & 未知 & 词表外的 token \\
+\texttt{[INST]} / \texttt{[/INST]} & 指令标记 & Chat 模板 \\
+\bottomrule
+\end{tabular}
+
+\subsection{Chat Template}
+
+现代 LLM 使用特定的对话模板：
+
+\begin{lstlisting}[language={}]
+# LLaMA-2 Chat 格式
+<s>[INST] <<SYS>>
+You are a helpful assistant.
+<</SYS>>
+
+What is 1+1? [/INST] 1+1 equals 2. </s>
+
+# ChatML 格式 (Qwen)
+<|im_start|>system
+You are a helpful assistant.<|im_end|>
+<|im_start|>user
+What is 1+1?<|im_end|>
+<|im_start|>assistant
+1+1 equals 2.<|im_end|>
+\end{lstlisting}
+
+\section{Tokenizer 的重要影响}
+
+\subsection{对模型效率的影响}
+
+\begin{lstlisting}[language={}]
+英文: "Hello world" -> 2 tokens（高效）
+中文: "你好世界"   -> 可能 4-6 tokens（低效，如果 tokenizer 主要在英文上训练）
+\end{lstlisting}
+
+这就是为什么：
+\begin{itemize}
+  \item 同样的上下文长度，中文能放的"内容"比英文少
+  \item 中文 LLM 需要专门优化 tokenizer（增加中文词表）
+\end{itemize}
+
+\subsection{词表大小的权衡}
+
+\begin{tabular}{lll}
+\toprule
+\textbf{词表大小} & \textbf{优点} & \textbf{缺点} \\
+\midrule
+小（如 32K） & Embedding 层参数少 & 序列更长，推理更慢 \\
+大（如 128K） & 序列更短，推理更快 & Embedding 层参数多 \\
+\bottomrule
+\end{tabular}
+
+\vspace{1em}
+典型配置：
+\begin{itemize}
+  \item LLaMA: 32,000
+  \item LLaMA-3: 128,256
+  \item Qwen: 151,936
+  \item GPT-4: \textasciitilde 100,000
+\end{itemize}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{BPE 的训练过程是什么？} \\
+    $\to$ 从字符开始，反复合并最频繁的相邻 pair
+
+  \item \textbf{BPE 和 WordPiece 的区别？} \\
+    $\to$ 合并标准不同：BPE 看频率，WordPiece 看似然提升
+
+  \item \textbf{为什么现代 LLM 用 SentencePiece？} \\
+    $\to$ 语言无关，直接处理原始文本，支持多种算法
+
+  \item \textbf{词表大小如何影响模型？} \\
+    $\to$ 大词表：序列短但 Embedding 大；小词表：序列长但 Embedding 小
+
+  \item \textbf{Tokenizer 对多语言模型有什么影响？} \\
+    $\to$ 训练数据中占比少的语言，token 粒度粗，效率低
+\end{enumerate}
+\end{interviewbox}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 用 HuggingFace tokenizers 库从零训练一个 BPE tokenizer
+  \item 对比 LLaMA 和 Qwen 的 tokenizer 在中英文上的 token 数量
+  \item 实现一个简单的 BPE 训练算法
+  \item 分析不同 tokenizer 对同一段文本的切分差异
+  \item 了解 tiktoken（OpenAI 的 tokenizer 库）的使用
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

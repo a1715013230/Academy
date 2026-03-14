@@ -1,0 +1,445 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{3.4 GRPO 组相对策略优化详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{GRPO 的背景}
+
+\subsection{PPO 的痛点}
+
+PPO 在 RLHF 中需要 \textbf{4 个模型}同时在 GPU 上：
+\begin{itemize}
+  \item Policy Model（策略模型）
+  \item Reference Model（参考模型）
+  \item Reward Model（奖励模型）
+  \item \textbf{Value Model（价值模型）}$\gets$ 额外的大模型，显存开销巨大
+\end{itemize}
+
+Value Model 的参数量通常和 Policy Model 一样大，这意味着 PPO 的显存需求几乎是 DPO 的两倍。
+
+\subsection{GRPO 的核心思想}
+
+\textbf{论文}：\textit{DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models} (Shao et al., 2024)
+
+GRPO 的关键创新：\textbf{去掉 Value Model，用组内相对奖励代替优势函数估计}。
+
+\begin{lstlisting}[language={}]
+PPO:  优势 A_t = R_t - V(s_t)     ← 需要 Value Model
+GRPO: 优势 A_i = (R_i - mean(R)) / std(R)  ← 只需要组内统计量
+\end{lstlisting}
+
+\section{GRPO 算法详解}
+
+\subsection{核心流程}
+
+对于每个 prompt $x$：
+
+\textbf{Step 1: 组采样（Group Sampling）}
+
+用当前策略 $\pi_\theta$ 对同一个 prompt 生成 $G$ 个回答：
+
+\[
+\{y_1, y_2, ..., y_G\} \sim \pi_{\theta_{old}}(\cdot | x)
+\]
+
+通常 $G = 8 \sim 64$。
+
+\textbf{Step 2: 计算奖励}
+
+用 Reward Model（或规则）对每个回答打分：
+
+\[
+\{r_1, r_2, ..., r_G\} = \{R(x, y_1), R(x, y_2), ..., R(x, y_G)\}
+\]
+
+\textbf{Step 3: 组内归一化（Group-Relative Advantage）}
+
+\[
+\hat{A}_i = \frac{r_i - \text{mean}(\{r_1, ..., r_G\})}{\text{std}(\{r_1, ..., r_G\})}
+\]
+
+直觉：不需要绝对的"好坏"标准，只需要知道\textbf{在这一组中谁更好}。
+
+\textbf{Step 4: PPO-style 更新}
+
+\[
+\mathcal{L}_{GRPO}(\theta) = -\frac{1}{G}\sum_{i=1}^{G} \frac{1}{|y_i|}\sum_{t=1}^{|y_i|} \min\left( r_t^{(i)}(\theta) \hat{A}_i, \; \text{clip}(r_t^{(i)}(\theta), 1-\epsilon, 1+\epsilon) \hat{A}_i \right) + \beta \cdot D_{KL}(\pi_\theta \| \pi_{ref})
+\]
+
+其中：
+
+\[
+r_t^{(i)}(\theta) = \frac{\pi_\theta(a_t^{(i)} | s_t^{(i)})}{\pi_{\theta_{old}}(a_t^{(i)} | s_t^{(i)})}
+\]
+
+\subsection{与 PPO 的关键区别}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+特性 & PPO & GRPO \\
+\midrule
+Value Model & 需要 & \textbf{不需要} \\
+优势估计 & $A_t = R_t - V(s_t)$（GAE） & $\hat{A}_i = \text{normalize}(r_i)$（组内归一化） \\
+优势粒度 & token 级别 & \textbf{序列级别}（整个回答一个优势值） \\
+采样方式 & 每个 prompt 生成 1 个回答 & 每个 prompt 生成 \textbf{G 个}回答 \\
+显存 & 4 个模型 & \textbf{3 个模型} \\
+适用场景 & 通用 & 有明确奖励信号的任务（数学、代码） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{PyTorch 实现核心}
+
+\begin{lstlisting}
+import torch
+import torch.nn.functional as F
+
+def grpo_loss(
+    policy_logprobs,      # (batch, group_size, seq_len) 当前策略的 log 概率
+    old_logprobs,         # (batch, group_size, seq_len) 旧策略的 log 概率
+    ref_logprobs,         # (batch, group_size, seq_len) 参考模型的 log 概率
+    rewards,              # (batch, group_size) 每个回答的奖励
+    response_mask,        # (batch, group_size, seq_len) 回答部分的 mask
+    clip_eps=0.2,
+    beta=0.01,
+):
+    """
+    GRPO Loss 计算
+    """
+    # Step 1: 组内归一化奖励 → 优势
+    reward_mean = rewards.mean(dim=-1, keepdim=True)
+    reward_std = rewards.std(dim=-1, keepdim=True).clamp(min=1e-8)
+    advantages = (rewards - reward_mean) / reward_std  # (batch, group_size)
+
+    # Step 2: 计算重要性采样比率 (token 级别)
+    log_ratio = policy_logprobs - old_logprobs  # (batch, group_size, seq_len)
+    ratio = torch.exp(log_ratio)
+
+    # Step 3: PPO Clipped Objective
+    # 将序列级优势扩展到 token 级别
+    advantages_expanded = advantages.unsqueeze(-1)  # (batch, group_size, 1)
+
+    surr1 = ratio * advantages_expanded
+    surr2 = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * advantages_expanded
+    policy_loss = -torch.min(surr1, surr2)
+
+    # 只对回答部分计算 loss
+    policy_loss = (policy_loss * response_mask).sum() / response_mask.sum()
+
+    # Step 4: KL 惩罚
+    kl = (policy_logprobs - ref_logprobs) * response_mask
+    kl_loss = kl.sum() / response_mask.sum()
+
+    total_loss = policy_loss + beta * kl_loss
+
+    return total_loss, {
+        "policy_loss": policy_loss.item(),
+        "kl_loss": kl_loss.item(),
+        "reward_mean": rewards.mean().item(),
+        "advantage_mean": advantages.mean().item(),
+    }
+\end{lstlisting}
+
+\section{Reward 函数设计}
+
+\subsection{基于规则的 Reward（数学/代码任务）}
+
+GRPO 最成功的应用场景是\textbf{有明确正确答案的任务}：
+
+\begin{lstlisting}
+def math_reward(response, ground_truth):
+    """数学任务的奖励函数"""
+    extracted_answer = extract_answer(response)  # 从回答中提取答案
+
+    if extracted_answer == ground_truth:
+        return 1.0   # 正确
+    else:
+        return 0.0   # 错误
+
+def code_reward(response, test_cases):
+    """代码任务的奖励函数"""
+    code = extract_code(response)
+    passed = 0
+    for test in test_cases:
+        try:
+            result = execute(code, test["input"])
+            if result == test["expected"]:
+                passed += 1
+        except:
+            pass
+    return passed / len(test_cases)  # 通过率
+\end{lstlisting}
+
+\subsection{基于 Reward Model 的 Reward}
+
+对于开放式任务（对话、写作），仍然需要 Reward Model：
+
+\begin{lstlisting}
+def rm_reward(prompt, response, reward_model):
+    """使用 Reward Model 打分"""
+    score = reward_model(prompt + response)
+    return score
+\end{lstlisting}
+
+\subsection{混合 Reward}
+
+\begin{lstlisting}
+def composite_reward(response, ground_truth=None):
+    """组合多种奖励信号"""
+    reward = 0.0
+
+    # 正确性奖励
+    if ground_truth:
+        reward += 1.0 * correctness_reward(response, ground_truth)
+
+    # 格式奖励（是否按要求格式输出）
+    reward += 0.1 * format_reward(response)
+
+    # 长度惩罚（避免过长或过短）
+    reward += 0.05 * length_penalty(response)
+
+    return reward
+\end{lstlisting}
+
+\section{DeepSeek 的 Aha Moment}
+
+\subsection{什么是 Aha Moment？}
+
+DeepSeek-R1 在 GRPO 训练过程中观察到的现象：模型自发地学会了\textbf{自我反思和纠错}。
+
+\begin{lstlisting}[language={}]
+训练前:
+  Q: 7 + 8 × 3 = ?
+  A: 7 + 8 × 3 = 15 × 3 = 45  ← 错误
+
+训练后（出现 Aha Moment）:
+  Q: 7 + 8 × 3 = ?
+  A: Let me think step by step.
+     7 + 8 × 3
+     Wait, I need to follow order of operations.
+     First: 8 × 3 = 24
+     Then: 7 + 24 = 31
+     The answer is 31.  ← 正确，且自发学会了反思
+\end{lstlisting}
+
+\subsection{为什么会出现？}
+
+\begin{itemize}
+  \item GRPO 的奖励信号只关注\textbf{最终答案是否正确}
+  \item 模型发现"先思考再回答"能获得更高的奖励
+  \item 自我纠错（"Wait, let me reconsider..."）也能提高正确率
+  \item 这些行为是\textbf{涌现的}，不是人为设计的
+\end{itemize}
+
+\subsection{复现 Aha Moment 的关键}
+
+\begin{enumerate}
+  \item \textbf{足够大的采样组}：$G \geq 16$，让模型有足够的探索空间
+  \item \textbf{明确的奖励信号}：数学/代码任务有客观正确答案
+  \item \textbf{足够的训练步数}：Aha Moment 通常在训练中后期出现
+  \item \textbf{不要过度约束格式}：让模型自由探索推理方式
+\end{enumerate}
+
+\section{GRPO 的熵坍缩问题}
+
+\subsection{什么是熵坍缩？}
+
+训练过程中，策略的\textbf{熵（entropy）急剧下降}，模型变得过于确定，只生成少数几种回答。
+
+\begin{lstlisting}[language={}]
+训练初期: 熵高，生成多样化的回答
+    ↓
+训练中期: 熵逐渐下降，开始收敛到好的策略
+    ↓
+熵坍缩:  熵接近 0，模型只会生成一种回答 ← 问题！
+\end{lstlisting}
+
+\subsection{为什么 GRPO 容易熵坍缩？}
+
+\begin{itemize}
+  \item 组内归一化使得"稍微好一点"的回答获得正优势
+  \item 模型倾向于重复生成这些"稍好"的回答
+  \item 正反馈循环：生成越集中 $\to$ 组内差异越小 $\to$ 归一化后优势越极端 $\to$ 更集中
+\end{itemize}
+
+\subsection{缓解方法}
+
+\begin{lstlisting}
+# 1. 添加熵正则化
+entropy = -(probs * log_probs).sum(dim=-1).mean()
+total_loss = policy_loss + beta * kl_loss - entropy_coef * entropy
+
+# 2. 动态调整 KL 系数
+if kl_divergence < target_kl * 0.5:
+    beta *= 0.9  # KL 太小，减小惩罚，允许更多探索
+elif kl_divergence > target_kl * 1.5:
+    beta *= 1.1  # KL 太大，增大惩罚
+
+# 3. 增大采样温度
+# 在采样阶段使用较高的温度，增加多样性
+responses = model.generate(prompts, temperature=1.0)  # 不要用低温
+
+# 4. 过滤同质化的组
+# 如果一组回答的奖励方差太小，跳过这个组
+if rewards.std() < min_reward_std:
+    continue
+\end{lstlisting}
+
+\section{GRPO vs PPO 深度对比}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+维度 & PPO & GRPO \\
+\midrule
+\textbf{优势估计} & Token 级 GAE（精细） & 序列级组归一化（粗糙） \\
+\textbf{Value Model} & 需要（额外显存） & 不需要 \\
+\textbf{采样效率} & 每 prompt 1 个回答 & 每 prompt G 个回答 \\
+\textbf{计算开销} & 较低（单次采样） & 较高（G 次采样） \\
+\textbf{显存} & 4 个模型 & 3 个模型 \\
+\textbf{训练稳定性} & 中等 & 较好（组归一化自带 baseline） \\
+\textbf{适用任务} & 通用 & 有明确奖励的任务更佳 \\
+\textbf{涌现能力} & 有 & 更强（Aha Moment） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{GRPO 的优势场景}
+
+\begin{itemize}
+  \item 数学推理（有标准答案）
+  \item 代码生成（有测试用例）
+  \item 逻辑推理（可验证）
+\end{itemize}
+
+\subsubsection{PPO 的优势场景}
+
+\begin{itemize}
+  \item 开放式对话（奖励信号模糊）
+  \item 需要精细 token 级控制的任务
+\end{itemize}
+
+\section{On-Policy vs Online 的思考}
+
+\subsection{概念区分}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+概念 & 含义 \\
+\midrule
+\textbf{On-policy} & 用当前策略采样的数据来更新当前策略 \\
+\textbf{Off-policy} & 用其他策略采样的数据来更新当前策略 \\
+\textbf{Online} & 训练过程中不断生成新数据 \\
+\textbf{Offline} & 使用预先收集好的固定数据集 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{各方法的分类}
+
+\begin{lstlisting}[language={}]
+DPO:   Offline + Off-policy（用固定的偏好数据集）
+PPO:   Online + On-policy（每步用当前策略采样）
+GRPO:  Online + On-policy（每步用当前策略采样 G 个回答）
+\end{lstlisting}
+
+\subsection{Online 的优势}
+
+\begin{itemize}
+  \item 模型可以探索新的回答空间
+  \item 避免分布偏移（训练数据和当前策略匹配）
+  \item 能发现 Aha Moment 等涌现行为
+\end{itemize}
+
+\subsection{Online 的代价}
+
+\begin{itemize}
+  \item 每步都需要生成回答（推理开销大）
+  \item 需要 Reward Model 实时打分
+  \item 训练速度比 Offline 慢
+\end{itemize}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{GRPO 的核心创新是什么？} \\
+    $\to$ 去掉 Value Model，用组内相对奖励归一化代替优势函数估计
+
+  \item \textbf{GRPO 的优势函数怎么计算？} \\
+    $\to$ 对同一 prompt 采样 G 个回答，奖励做组内 z-score 归一化
+
+  \item \textbf{什么是 Aha Moment？如何复现？} \\
+    $\to$ 模型自发学会自我反思和纠错；需要足够大的采样组、明确的奖励信号、充分的训练
+
+  \item \textbf{GRPO 的熵坍缩是什么？怎么解决？} \\
+    $\to$ 策略熵急剧下降，模型只生成少数回答；用熵正则化、动态 KL 系数、增大采样温度缓解
+
+  \item \textbf{GRPO 的 Clip 机制和 PPO 一样吗？} \\
+    $\to$ 一样，都是裁剪重要性采样比率，限制更新幅度
+
+  \item \textbf{RL 中重要性采样的作用是什么？} \\
+    $\to$ 允许用旧策略采样的数据来估计新策略的期望，提高数据利用率
+
+  \item \textbf{On-policy 和 Online 的区别？} \\
+    $\to$ On-policy 指用当前策略的数据更新；Online 指训练中不断生成新数据。GRPO 两者都是
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 在一个简单的数学任务上实现 GRPO 训练
+  \item 实现组内奖励归一化，对比不同组大小 G 的效果
+  \item 监控训练过程中的熵变化，观察是否出现熵坍缩
+  \item 设计一个 Reward 函数（数学正确性 + 格式奖励）
+  \item 尝试复现简单版本的 Aha Moment（在 GSM8K 等数学数据集上）
+  \item 对比 GRPO 和 DPO 在数学任务上的效果
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

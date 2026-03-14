@@ -1,0 +1,114 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\input{../../preamble.tex}
+
+\title{AgentOwl 面试速查卡\\多步工具调用：SFT $\rightarrow$ GRPO $\rightarrow$ DPO(消融) $\rightarrow$ Flywheel}
+\author{}
+\date{2026-02}
+
+\begin{document}
+\maketitle
+
+\begin{keypoint}[一句话定位]
+训练 7B 模型学会多步工具调用决策，走 SFT$\rightarrow$GRPO$\rightarrow$飞轮，在 BFCL 上超过 GPT-3.5-Turbo。
+\end{keypoint}
+
+\section{核心流程（30 秒版本）}
+\begin{enumerate}[leftmargin=1.5em]
+  \item 数据工程：Glaive/ToolBench/AgentInstruct，统一为 Function Calling 格式
+  \item SFT 冷启动：学工具调用协议（JSON schema）
+  \item GRPO：用工具选择+参数+任务完成率做可验证奖励
+  \item DPO 消融
+  \item 飞轮回流
+  \item 评估+部署：BFCL 评测 + vLLM + Gradio
+\end{enumerate}
+
+\section{奖励速记}
+\begin{itemize}[leftmargin=1.5em]
+  \item tool\_select / param\_correct / task\_complete
+  \item 权重：0.3 / 0.3 / 0.4
+  \item 多步链只看最终结果（稳定、避免 reward hacking）
+\end{itemize}
+
+\section{模块化 Q\&A（按模块速记）}
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{数据工程}：为什么三份数据？答：质量+多步+多样性互补。为何加负样本？答：抑制过度调用。
+  \item \textbf{SFT/GRPO}：为什么先 SFT？答：先稳协议再学决策。为什么用 Function Calling 不用 ReAct？答：结构化评测更可靠。
+  \item \textbf{评估/部署}：为什么用 BFCL？答：函数调用标准基准。和 MathOwl 差异？答：MathOwl 看正确率，这里看工具与参数。
+\end{itemize}
+
+\section{Debug 故事速记（3 条）}
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{工具幻觉}：调用不存在工具 $\rightarrow$ 加负样本 + 白名单校验
+  \item \textbf{参数格式错}：JSON 解析失败 $\rightarrow$ 强化 SFT 格式一致性
+  \item \textbf{多步链中断}：中间结果格式漂移 $\rightarrow$ 统一工具返回格式
+\end{itemize}
+
+\section{最后 10 句话（面试前背诵）}
+\begin{enumerate}[leftmargin=1.5em]
+  \item 我做的是多步工具调用决策，不是简单问答。
+  \item 7B 也能做好工具调用，关键在数据与训练方法。
+  \item 先 SFT 学协议，再 GRPO 学决策。
+  \item 奖励三分量：工具选对、参数正确、任务完成。
+  \item 多步链只看最终结果，避免中间步骤投机。
+  \item DPO 只做消融，不是主线。
+  \item 飞轮回流“接近正确但失败”的样本。
+  \item 评估以 BFCL 为主，目标超过 GPT-3.5。
+  \item 我能解释每类错误的根因与修复。
+  \item 成本与指标权衡，保证可复现。
+\end{enumerate}
+
+\section{消融表（占位）}
+\begin{center}
+\begin{tabular}{lccccc}
+\toprule
+Model & Tool Select Acc & Param Acc & Task Complete & Avg Tool Calls & Cost \\
+\midrule
+Qwen2.5-7B 原始 & -- & -- & -- & -- & -- \\
+GPT-3.5-Turbo & -- & -- & -- & -- & -- \\
+AgentOwl SFT-only & -- & -- & -- & -- & -- \\
+AgentOwl SFT+GRPO & -- & -- & -- & -- & -- \\
+AgentOwl SFT+DPO & -- & -- & -- & -- & -- \\
+AgentOwl SFT+GRPO+Flywheel & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{典型失败案例}
+\begin{itemize}[leftmargin=1.5em]
+  \item 工具幻觉：调用不存在工具或错工具
+  \item 参数类型错误：JSON 可解析但类型不匹配
+  \item 多步链中断：第二步依赖第一步输出但格式漂移
+  \item 过度调用：无需工具也触发工具
+  \item 格式不稳定：tool\_calls 结构缺字段
+\end{itemize}
+
+\section{成本预算（粗估）}
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+阶段 & 预估成本（元） \\
+\midrule
+SFT & 20--30 \\
+GRPO & 40--60 \\
+DPO（消融） & 16--24 \\
+飞轮（2--3 轮） & 20--30 \\
+评估+部署 & 10--16 \\
+\midrule
+合计 & 106--160 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{interviewbox}[高频追问速答]
+\textbf{Q: 为什么 Agent 适合 GRPO？}\\
+A: 工具调用结果可验证，奖励更可靠。\\
+\textbf{Q: 为什么不用 ReAct？}\\
+A: Function Calling 可结构化评测，便于奖励设计。\\
+\textbf{Q: 为什么先 SFT？}\\
+A: 不做 SFT 输出协议不稳定，GRPO 学不到东西。\\
+\textbf{Q: 多步链如何防投机？}\\
+A: 只看最终结果，并限制多余调用。
+\end{interviewbox}
+
+\end{document}

@@ -1,0 +1,12 @@
+# QuantOwl SFT config template
+
+stage: sft
+project_name: QuantOwl
+task_domain: tabmwp
+output_protocol: think_tool_observation_answer
+tools:
+  - calculator
+  - table_ops
+notes:
+  - Keep python_exec out of the mainline.
+  - Use GSM8K only for baseline alignment and sanity checks.

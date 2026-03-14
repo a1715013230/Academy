@@ -1,0 +1,249 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][\text{面试高频问题}]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][\text{动手练习}]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.3 位置编码详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{为什么需要位置编码？}
+
+Attention 机制的本质是\textbf{集合操作}——它对输入的顺序是不敏感的：
+
+\begin{lstlisting}
+# 这两个输入对 Attention 来说完全一样
+input1 = ["我", "爱", "你"]
+input2 = ["你", "爱", "我"]
+# Attention(input1) 的注意力权重 == Attention(input2) 的注意力权重（只是行列重排）
+\end{lstlisting}
+
+但语言是有顺序的！"我爱你"和"你爱我"意思完全不同。所以必须\textbf{显式注入位置信息}。
+
+\section{绝对位置编码}
+
+\subsection{正弦余弦位置编码（Sinusoidal PE）}
+
+原始 Transformer 论文提出，用不同频率的正弦/余弦函数编码位置：
+
+\[
+PE_{(pos, 2i)} = \sin\left(\frac{pos}{10000^{2i/d}}\right)
+\]
+
+\[
+PE_{(pos, 2i+1)} = \cos\left(\frac{pos}{10000^{2i/d}}\right)
+\]
+
+其中：
+\begin{itemize}
+  \item $pos$：token 在序列中的位置（0, 1, 2, ...）
+  \item $i$：维度索引
+  \item $d$：模型维度
+\end{itemize}
+
+\begin{lstlisting}
+import torch
+import math
+
+def sinusoidal_position_encoding(max_len, d_model):
+    pe = torch.zeros(max_len, d_model)
+    position = torch.arange(0, max_len).unsqueeze(1).float()
+    div_term = torch.exp(
+        torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+    )
+
+    pe[:, 0::2] = torch.sin(position * div_term)  # 偶数维
+    pe[:, 1::2] = torch.cos(position * div_term)  # 奇数维
+    return pe
+\end{lstlisting}
+
+\textbf{设计直觉}：
+\begin{itemize}
+  \item 不同维度使用不同频率，类似"二进制钟表"
+  \item 低维度变化快（高频），高维度变化慢（低频）
+  \item 相对位置可以通过线性变换表示：$PE_{pos+k}$ 可以表示为 $PE_{pos}$ 的线性函数
+\end{itemize}
+
+\subsection{可学习位置编码（Learned PE）}
+
+直接用一个 Embedding 层学习每个位置的向量：
+
+\begin{lstlisting}
+class LearnedPositionEncoding(nn.Module):
+    def __init__(self, max_len, d_model):
+        super().__init__()
+        self.pe = nn.Embedding(max_len, d_model)
+
+    def forward(self, x):
+        # x: (batch, seq_len, d_model)
+        positions = torch.arange(x.size(1), device=x.device)
+        return x + self.pe(positions)
+\end{lstlisting}
+
+\textbf{使用模型}：GPT-2, BERT
+
+\textbf{问题}：无法外推到训练时未见过的长度。
+
+\subsection{绝对位置编码的通用问题}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+问题 & 说明 \\
+\midrule
+\textbf{长度外推差} & 训练 512 长度，推理 1024 时效果急剧下降 \\
+\textbf{不直接建模相对关系} & "A在B前面2个位置"这种信息需要模型自己学 \\
+\textbf{加法注入} & 位置信息和语义信息混在一起，可能互相干扰 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{相对位置编码}
+
+\subsection{核心思想}
+
+不编码"我在第几个位置"，而是编码"我和你之间距离多远"。
+
+\subsection{ALiBi（Attention with Linear Biases）}
+
+\textbf{论文}：\textit{Train Short, Test Long} (Press et al., 2022)
+
+核心思想极其简单：\textbf{在注意力分数上加一个与距离成正比的负偏置}。
+
+\[
+\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}} - m \cdot |i - j|\right) V
+\]
+
+其中 $m$ 是每个注意力头的固定斜率（不可学习），按几何级数设置：
+
+\begin{lstlisting}[language={}]
+对于 8 个头: m = [1/1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64, 1/128]
+即: m_h = 2^{-8h/H}, h = 1, 2, ..., H
+\end{lstlisting}
+
+\begin{lstlisting}
+def alibi_bias(seq_len, num_heads):
+    """生成 ALiBi 偏置矩阵"""
+    # 每个头的斜率
+    slopes = torch.tensor([2 ** (-8 * i / num_heads) for i in range(1, num_heads + 1)])
+
+    # 距离矩阵: |i - j|
+    positions = torch.arange(seq_len)
+    distance = torch.abs(positions.unsqueeze(0) - positions.unsqueeze(1))  # (seq_len, seq_len)
+
+    # (num_heads, seq_len, seq_len)
+    bias = -slopes.unsqueeze(1).unsqueeze(2) * distance.unsqueeze(0)
+    return bias
+\end{lstlisting}
+
+\textbf{ALiBi 的优势}：
+\begin{itemize}
+  \item 实现极其简单（只加一个偏置）
+  \item 不需要额外参数
+  \item 长度外推能力强（训练 1024，推理 2048 效果不错）
+  \item 不同头的斜率不同 $\to$ 有的头关注局部，有的头关注全局
+\end{itemize}
+
+\textbf{使用模型}：BLOOM, MPT
+
+\subsection{ALiBi 的局限}
+
+\begin{itemize}
+  \item 偏置是线性衰减，可能过于简单
+  \item 在超长上下文（>4x 训练长度）时外推能力也会下降
+  \item 被 RoPE 在大多数场景超越
+\end{itemize}
+
+\section{RoPE（旋转位置编码）}
+
+\begin{quote}
+RoPE 非常重要，单独在下一节 \texttt{04\_rope.md} 详细讲解
+\end{quote}
+
+RoPE 是目前 LLM 的主流选择（LLaMA, Qwen, DeepSeek, Mistral 等都使用），核心思想是通过旋转矩阵将位置信息编码到 Q 和 K 中。
+
+\section{各种位置编码对比}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lllll}
+\toprule
+方法 & 类型 & 参数 & 长度外推 & 使用模型 \\
+\midrule
+Sinusoidal & 绝对 & 无 & 差 & 原始 Transformer \\
+Learned & 绝对 & 有 & 差 & GPT-2, BERT \\
+ALiBi & 相对 & 无 & 较好 & BLOOM, MPT \\
+\textbf{RoPE} & \textbf{相对} & \textbf{无} & \textbf{好（配合扩展）} & \textbf{LLaMA, Qwen, DeepSeek} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{为什么 Transformer 需要位置编码？}
+
+  $\to$ Attention 是置换不变的，无法区分序列顺序
+
+  \item \textbf{绝对位置编码和相对位置编码的区别？}
+
+  $\to$ 绝对编码每个位置一个向量；相对编码关注 token 间距离
+
+  \item \textbf{ALiBi 的原理？为什么能外推？}
+
+  $\to$ 在注意力分数上加线性距离惩罚；因为偏置模式在任意长度上都有意义
+
+  \item \textbf{为什么现代 LLM 都用 RoPE？}
+
+  $\to$ 理论优雅（旋转不变性）、实现高效、外推能力强（配合扩展方法）
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 实现 Sinusoidal PE，可视化不同维度的波形
+  \item 实现 ALiBi，观察不同头的注意力模式差异
+  \item 对比 Learned PE 和 Sinusoidal PE 在不同序列长度上的表现
+  \item 阅读 ALiBi 论文中的外推实验结果
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

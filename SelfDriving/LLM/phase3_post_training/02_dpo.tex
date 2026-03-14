@@ -1,0 +1,362 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{3.2 DPO 直接偏好优化详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{从 RLHF 到 DPO}
+
+\subsection{RLHF 的标准流程}
+
+\begin{lstlisting}[language={}]
+Step 1: SFT → 得到 SFT 模型
+Step 2: 训练 Reward Model（奖励模型）
+Step 3: 用 PPO 优化策略模型（基于 Reward Model 的反馈）
+\end{lstlisting}
+
+RLHF 的问题：
+\begin{itemize}
+  \item 需要单独训练 Reward Model
+  \item PPO 训练不稳定，超参数敏感
+  \item 需要同时维护 4 个模型（policy, reference, reward, value）
+  \item 工程复杂度高
+\end{itemize}
+
+\subsection{DPO 的核心思想}
+
+\textbf{论文}：\textit{Direct Preference Optimization: Your Language Model is Secretly a Reward Model} (Rafailov et al., 2023)
+
+DPO 的关键洞察：\textbf{可以跳过 Reward Model，直接用偏好数据优化策略模型}。
+
+\begin{lstlisting}[language={}]
+RLHF: 偏好数据 → 训练 Reward Model → PPO 优化策略
+DPO:  偏好数据 → 直接优化策略（一步到位）
+\end{lstlisting}
+
+\section{DPO 的数学推导}
+
+\subsection{RLHF 的优化目标}
+
+\[
+\max_{\pi_\theta} \mathbb{E}_{x \sim D, y \sim \pi_\theta(y|x)} \left[ r(x, y) \right] - \beta \cdot D_{KL}\left[\pi_\theta(y|x) \| \pi_{ref}(y|x)\right]
+\]
+
+即：最大化奖励，同时不要偏离参考模型太远。
+
+\subsection{最优策略的闭式解}
+
+上述优化问题有闭式解：
+
+\[
+\pi^*(y|x) = \frac{1}{Z(x)} \pi_{ref}(y|x) \exp\left(\frac{r(x,y)}{\beta}\right)
+\]
+
+反解出奖励函数：
+
+\[
+r(x, y) = \beta \log \frac{\pi^*(y|x)}{\pi_{ref}(y|x)} + \beta \log Z(x)
+\]
+
+\subsection{DPO 的 Loss}
+
+将上述奖励函数代入 Bradley-Terry 偏好模型：
+
+\[
+P(y_w \succ y_l | x) = \sigma\left(r(x, y_w) - r(x, y_l)\right)
+\]
+
+得到 DPO 的损失函数：
+
+\[
+\mathcal{L}_{DPO}(\pi_\theta; \pi_{ref}) = -\mathbb{E}_{(x, y_w, y_l) \sim D} \left[ \log \sigma \left( \beta \log \frac{\pi_\theta(y_w|x)}{\pi_{ref}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{ref}(y_l|x)} \right) \right]
+\]
+
+其中：
+\begin{itemize}
+  \item $y_w$：偏好的（winning）回答
+  \item $y_l$：不偏好的（losing）回答
+  \item $\pi_\theta$：正在训练的策略模型
+  \item $\pi_{ref}$：参考模型（通常是 SFT 模型，冻结）
+  \item $\beta$：温度参数，控制偏离参考模型的程度
+  \item $\sigma$：sigmoid 函数
+\end{itemize}
+
+\subsection{直觉理解}
+
+DPO Loss 做的事情：
+
+\begin{lstlisting}[language={}]
+对于每个 (问题, 好回答, 差回答) 三元组：
+  - 增大模型生成"好回答"的概率
+  - 减小模型生成"差回答"的概率
+  - 同时不要偏离参考模型太远（通过 log ratio 实现）
+\end{lstlisting}
+
+\section{DPO 的数据格式}
+
+\subsection{偏好数据}
+
+\begin{lstlisting}[language={}]
+{
+    "prompt": "请解释什么是量子计算",
+    "chosen": "量子计算是一种利用量子力学原理进行计算的技术。与经典计算机使用比特（0或1）不同，量子计算机使用量子比特（qubit），它可以同时处于0和1的叠加态...",
+    "rejected": "量子计算就是用量子来计算东西，很厉害的技术。"
+}
+\end{lstlisting}
+
+\subsection{数据来源}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+来源 & 说明 \\
+\midrule
+人工标注 & 标注员对比两个回答，选择更好的 \\
+AI 反馈 & 用 GPT-4 等强模型判断哪个回答更好 \\
+自动构造 & 用同一模型不同温度采样，选最好和最差的 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+常用数据集：
+\begin{itemize}
+  \item \textbf{Anthropic HH-RLHF}：人类偏好数据
+  \item \textbf{UltraFeedback}：GPT-4 标注的偏好数据
+  \item \textbf{Nectar}：多来源偏好数据
+\end{itemize}
+
+\section{DPO 的实现}
+
+\subsection{PyTorch 实现核心}
+
+\begin{lstlisting}
+import torch
+import torch.nn.functional as F
+
+def dpo_loss(
+    policy_chosen_logps,    # π_θ(y_w|x) 的 log 概率
+    policy_rejected_logps,  # π_θ(y_l|x) 的 log 概率
+    ref_chosen_logps,       # π_ref(y_w|x) 的 log 概率
+    ref_rejected_logps,     # π_ref(y_l|x) 的 log 概率
+    beta=0.1,
+):
+    """
+    计算 DPO loss
+    """
+    # 计算 log ratios
+    chosen_logratios = policy_chosen_logps - ref_chosen_logps
+    rejected_logratios = policy_rejected_logps - ref_rejected_logps
+
+    # DPO loss
+    logits = beta * (chosen_logratios - rejected_logratios)
+    loss = -F.logsigmoid(logits).mean()
+
+    # 有用的指标
+    chosen_rewards = beta * chosen_logratios.detach()
+    rejected_rewards = beta * rejected_logratios.detach()
+    reward_margin = (chosen_rewards - rejected_rewards).mean()
+
+    return loss, chosen_rewards.mean(), rejected_rewards.mean(), reward_margin
+
+
+def compute_logps(model, input_ids, labels, loss_mask):
+    """计算序列的 log 概率"""
+    logits = model(input_ids).logits
+    log_probs = F.log_softmax(logits[:, :-1, :], dim=-1)
+
+    # 取对应 token 的 log 概率
+    per_token_logps = log_probs.gather(-1, labels[:, 1:].unsqueeze(-1)).squeeze(-1)
+
+    # 只计算回答部分
+    return (per_token_logps * loss_mask[:, 1:]).sum(dim=-1)
+\end{lstlisting}
+
+\subsection{使用 TRL 库}
+
+\begin{lstlisting}
+from trl import DPOTrainer, DPOConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from datasets import load_dataset
+
+# 加载模型
+model = AutoModelForCausalLM.from_pretrained("sft_model_path")
+ref_model = AutoModelForCausalLM.from_pretrained("sft_model_path")  # 冻结的参考模型
+tokenizer = AutoTokenizer.from_pretrained("sft_model_path")
+
+# 加载偏好数据
+dataset = load_dataset("argilla/ultrafeedback-binarized-preferences")
+
+# DPO 训练配置
+dpo_config = DPOConfig(
+    output_dir="./dpo_output",
+    beta=0.1,                          # KL 惩罚系数
+    learning_rate=5e-7,                # DPO 学习率通常很小
+    num_train_epochs=1,                # 通常只训练 1 epoch
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    bf16=True,
+    max_length=1024,
+    max_prompt_length=512,
+)
+
+# 训练
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=dpo_config,
+    train_dataset=dataset["train"],
+    tokenizer=tokenizer,
+)
+
+trainer.train()
+\end{lstlisting}
+
+\section{DPO 的超参数}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+超参数 & 推荐值 & 说明 \\
+\midrule
+$\beta$ & 0.1 -- 0.5 & 越大越保守（越接近参考模型） \\
+学习率 & 1e-7 \textasciitilde{} 5e-6 & 比 SFT 小很多 \\
+Epochs & 1--3 & 容易过拟合，通常 1 epoch \\
+Batch size & 32--128 & 偏好学习需要较大 batch \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{$\beta$ 的影响}
+
+\begin{lstlisting}[language={}]
+β 太小 (0.01): 模型偏离参考模型太远，可能"忘记"预训练知识
+β 太大 (1.0):  模型几乎不更新，学不到偏好
+β 适中 (0.1):  平衡偏好学习和知识保持
+\end{lstlisting}
+
+\section{DPO 的变体}
+
+\subsection{IPO（Identity Preference Optimization）}
+
+修改 loss 函数，避免 DPO 在偏好差距大时的过拟合：
+
+\[
+\mathcal{L}_{IPO} = \left(\log \frac{\pi_\theta(y_w|x)}{\pi_{ref}(y_w|x)} - \log \frac{\pi_\theta(y_l|x)}{\pi_{ref}(y_l|x)} - \frac{1}{2\beta}\right)^2
+\]
+
+\subsection{KTO（Kahneman-Tversky Optimization）}
+
+不需要成对的偏好数据，只需要"好"或"差"的标签：
+
+\begin{lstlisting}[language={}]
+DPO 数据: (prompt, chosen, rejected)  ← 需要成对
+KTO 数据: (prompt, response, good/bad) ← 只需要单个标签
+\end{lstlisting}
+
+\subsection{ORPO（Odds Ratio Preference Optimization）}
+
+将 SFT 和偏好优化合并为一步，不需要参考模型。
+
+\subsection{SimPO（Simple Preference Optimization）}
+
+用序列平均 log 概率代替总 log 概率，不需要参考模型：
+
+\[
+\mathcal{L}_{SimPO} = -\log\sigma\left(\frac{\beta}{|y_w|}\log\pi_\theta(y_w|x) - \frac{\beta}{|y_l|}\log\pi_\theta(y_l|x) - \gamma\right)
+\]
+
+\section{DPO vs RLHF(PPO)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+特性 & DPO & RLHF (PPO) \\
+\midrule
+需要 Reward Model & 否 & 是 \\
+训练稳定性 & 高 & 低（PPO 超参敏感） \\
+工程复杂度 & 低 & 高（4个模型） \\
+显存需求 & 2个模型 & 4个模型 \\
+在线采样 & 否（离线） & 是（在线） \\
+效果 & 好 & 理论上更好（在线探索） \\
+适用场景 & 大多数场景 & 需要在线探索的场景 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{DPO 的核心思想是什么？} \\
+    $\to$ 跳过 Reward Model，直接用偏好数据优化策略模型
+
+  \item \textbf{DPO 的 loss 函数是什么？直觉是什么？} \\
+    $\to$ 增大好回答的概率，减小差回答的概率，同时约束不偏离参考模型
+
+  \item \textbf{DPO 中 $\beta$ 的作用？} \\
+    $\to$ 控制偏离参考模型的程度，越大越保守
+
+  \item \textbf{DPO 和 PPO 的区别？} \\
+    $\to$ DPO 是离线的、不需要 Reward Model；PPO 是在线的、需要 Reward Model
+
+  \item \textbf{DPO 的参考模型是什么？为什么需要？} \\
+    $\to$ 通常是 SFT 模型，防止策略模型偏离太远导致退化
+
+  \item \textbf{DPO 有什么局限性？} \\
+    $\to$ 离线学习，无法探索新的回答空间；对数据质量敏感
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 用 TRL 的 DPOTrainer 训练一个模型
+  \item 从零实现 DPO loss 函数
+  \item 对比不同 $\beta$ 值的训练效果
+  \item 构造一个简单的偏好数据集并训练
+  \item 对比 DPO 和 SFT-only 模型的输出质量
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

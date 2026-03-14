@@ -1,0 +1,323 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{1.5 优化器详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{为什么优化器很重要？}
+
+优化器决定了模型参数如何更新。选择合适的优化器直接影响：
+\begin{itemize}
+  \item 训练速度（收敛快慢）
+  \item 训练稳定性（是否会 loss spike）
+  \item 最终模型质量（能否找到好的局部最优）
+\end{itemize}
+
+\section{SGD（随机梯度下降）}
+
+\subsection{基本公式}
+
+\[
+\theta_{t+1} = \theta_t - \eta \cdot g_t
+\]
+
+其中 $g_t = \nabla_\theta L(\theta_t)$ 是梯度，$\eta$ 是学习率。
+
+\subsection{问题}
+
+\begin{itemize}
+  \item 所有参数用同一个学习率
+  \item 在鞍点和平坦区域收敛极慢
+  \item 对学习率非常敏感
+\end{itemize}
+
+\section{Adam（Adaptive Moment Estimation）}
+
+\subsection{核心思想}
+
+结合\textbf{动量（Momentum）}和\textbf{自适应学习率（RMSProp）}：
+
+\begin{itemize}
+  \item 一阶矩（动量）：梯度的指数移动平均 $\rightarrow$ 方向
+  \item 二阶矩：梯度平方的指数移动平均 $\rightarrow$ 步长自适应
+\end{itemize}
+
+\subsection{公式}
+
+\begin{lstlisting}[language={}]
+m_t = beta1 * m_{t-1} + (1 - beta1) * g_t          # 一阶矩估计（动量）
+v_t = beta2 * v_{t-1} + (1 - beta2) * g_t^2         # 二阶矩估计（自适应学习率）
+
+m_hat_t = m_t / (1 - beta1^t)                        # 偏差修正
+v_hat_t = v_t / (1 - beta2^t)                        # 偏差修正
+
+theta_{t+1} = theta_t - eta * m_hat_t / (sqrt(v_hat_t) + eps)
+\end{lstlisting}
+
+\subsection{默认超参数}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+参数 & 默认值 & 含义 \\
+\midrule
+$\eta$ & 1e-3 & 学习率 \\
+$\beta_1$ & 0.9 & 一阶矩衰减率 \\
+$\beta_2$ & 0.999 & 二阶矩衰减率 \\
+$\epsilon$ & 1e-8 & 数值稳定性 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{PyTorch 实现原理}
+
+\begin{lstlisting}
+class SimpleAdam:
+    def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8):
+        self.params = list(params)
+        self.lr = lr
+        self.beta1, self.beta2 = betas
+        self.eps = eps
+        self.t = 0
+        self.m = [torch.zeros_like(p) for p in self.params]  # 一阶矩
+        self.v = [torch.zeros_like(p) for p in self.params]  # 二阶矩
+
+    def step(self):
+        self.t += 1
+        for i, p in enumerate(self.params):
+            if p.grad is None:
+                continue
+            g = p.grad
+
+            self.m[i] = self.beta1 * self.m[i] + (1 - self.beta1) * g
+            self.v[i] = self.beta2 * self.v[i] + (1 - self.beta2) * g ** 2
+
+            m_hat = self.m[i] / (1 - self.beta1 ** self.t)
+            v_hat = self.v[i] / (1 - self.beta2 ** self.t)
+
+            p.data -= self.lr * m_hat / (torch.sqrt(v_hat) + self.eps)
+\end{lstlisting}
+
+\section{AdamW（Adam with Decoupled Weight Decay）}
+
+\subsection{Adam 的权重衰减问题}
+
+标准 Adam 中的 L2 正则化和权重衰减\textbf{不等价}：
+
+\begin{lstlisting}
+# L2 正则化（在 loss 中加）：
+loss = original_loss + lambda * ||theta||^2
+# 梯度变为: g + 2*lambda*theta
+# 但 Adam 会对这个梯度做自适应缩放，导致正则化效果被削弱
+
+# 权重衰减（直接在参数更新中减）：
+theta = theta - eta * (adam_update + lambda * theta)
+# 不受 Adam 的自适应缩放影响
+\end{lstlisting}
+
+\subsection{AdamW 公式}
+
+\begin{lstlisting}[language={}]
+m_t, v_t, m_hat_t, v_hat_t 与 Adam 相同
+
+theta_{t+1} = theta_t - eta * (m_hat_t / (sqrt(v_hat_t) + eps) + lambda * theta_t)
+                         |--- Adam 更新 ---|                    |--- 解耦的权重衰减
+\end{lstlisting}
+
+\subsection{为什么 LLM 都用 AdamW？}
+
+\begin{itemize}
+  \item 权重衰减效果更好（不被自适应学习率干扰）
+  \item 泛化性能更好
+  \item 已成为 LLM 训练的标准选择
+\end{itemize}
+
+\textbf{使用模型}：GPT-3, LLaMA, Qwen, DeepSeek 等几乎所有 LLM
+
+\section{学习率调度（Learning Rate Schedule）}
+
+优化器配合学习率调度器使用，这在 LLM 训练中至关重要。
+
+\subsection{Warmup}
+
+训练初期用很小的学习率，逐步增大到目标值：
+
+\begin{lstlisting}
+# Linear Warmup
+if step < warmup_steps:
+    lr = base_lr * step / warmup_steps
+\end{lstlisting}
+
+\textbf{为什么需要 Warmup？}
+\begin{itemize}
+  \item 训练初期参数随机，梯度方向不可靠
+  \item 大学习率 + 不可靠梯度 = 训练不稳定
+  \item Adam 的二阶矩估计在初期也不准确
+\end{itemize}
+
+\subsection{Cosine Decay（余弦衰减）}
+
+Warmup 之后，学习率按余弦曲线衰减：
+
+\[
+\eta_t = \eta_{min} + \frac{1}{2}(\eta_{max} - \eta_{min})\left(1 + \cos\left(\frac{t - T_w}{T - T_w}\pi\right)\right)
+\]
+
+\begin{lstlisting}
+def cosine_schedule(step, warmup_steps, total_steps, base_lr, min_lr=0):
+    if step < warmup_steps:
+        return base_lr * step / warmup_steps
+    progress = (step - warmup_steps) / (total_steps - warmup_steps)
+    return min_lr + 0.5 * (base_lr - min_lr) * (1 + math.cos(math.pi * progress))
+\end{lstlisting}
+
+\subsection{典型 LLM 训练的学习率曲线}
+
+\begin{lstlisting}[language={}]
+学习率
+  ^
+  |     /----------------------------------\
+  |    /                                    \
+  |   /                                      \
+  |  /                                        \
+  | /                                          \___
+  |/                                               \_____
+  +---------------------------------------------------- step
+  ^ warmup                                  cosine decay
+\end{lstlisting}
+
+典型配置（以 LLaMA 为例）：
+\begin{itemize}
+  \item Peak LR: 3e-4
+  \item Min LR: 3e-5（peak 的 1/10）
+  \item Warmup: 2000 steps
+  \item Weight decay: 0.1
+\end{itemize}
+
+\section{其他值得了解的优化器}
+
+\subsection{Adafactor}
+
+\begin{itemize}
+  \item Google 提出，用于 T5 等模型
+  \item 不存储完整的二阶矩，用行列分解近似 $\rightarrow$ 省显存
+  \item 适合超大模型训练
+\end{itemize}
+
+\subsection{LION（EvoLved Sign Momentum）}
+
+\begin{itemize}
+  \item Google 用进化算法搜索出的优化器
+  \item 只用梯度的符号（sign）更新，不存储二阶矩
+  \item 显存占用比 Adam 少 \textasciitilde 50\%
+  \item 在某些场景下效果与 AdamW 相当
+\end{itemize}
+
+\subsection{8-bit Adam（bitsandbytes）}
+
+\begin{itemize}
+  \item 将优化器状态量化到 8-bit
+  \item 显存节省 \textasciitilde 75\%（优化器状态通常占总显存的很大比例）
+  \item 效果几乎无损
+\end{itemize}
+
+\section{优化器显存占用分析}
+
+对于参数量为 $P$ 的模型（fp16 训练）：
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+组件 & 显存 & 说明 \\
+\midrule
+模型参数 & $2P$ & fp16 \\
+梯度 & $2P$ & fp16 \\
+Adam 一阶矩 $m$ & $4P$ & fp32 \\
+Adam 二阶矩 $v$ & $4P$ & fp32 \\
+主权重副本 & $4P$ & fp32（混合精度训练需要） \\
+\textbf{总计} & $16P$ & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+例如 7B 模型：$16 \times 7 \times 10^9 = 112$ GB
+
+这就是为什么 7B 模型训练至少需要 \textasciitilde 120GB 显存（不算激活值）。
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{Adam 和 SGD 的区别？}
+
+  $\rightarrow$ Adam 有动量和自适应学习率，收敛更快但可能泛化稍差
+
+  \item \textbf{AdamW 和 Adam 的区别？为什么 LLM 用 AdamW？}
+
+  $\rightarrow$ AdamW 解耦了权重衰减，正则化效果更好
+
+  \item \textbf{为什么需要 Warmup？}
+
+  $\rightarrow$ 训练初期梯度不可靠，大学习率会导致不稳定
+
+  \item \textbf{LLM 训练的典型学习率调度是什么？}
+
+  $\rightarrow$ Linear Warmup + Cosine Decay
+
+  \item \textbf{优化器状态占多少显存？}
+
+  $\rightarrow$ Adam 的 m 和 v 各占 4P bytes（fp32），总共 8P bytes
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 从零实现 Adam 和 AdamW，对比 L2 正则化 vs 解耦权重衰减的效果
+  \item 实现 Cosine Schedule with Warmup
+  \item 在 MNIST 上对比 SGD、Adam、AdamW 的收敛曲线
+  \item 计算一个 7B 模型的完整显存需求（参数 + 梯度 + 优化器状态 + 激活值）
+\end{enumerate}
+\end{practicebox}
+
+\end{document}

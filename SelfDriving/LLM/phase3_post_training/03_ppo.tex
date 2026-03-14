@@ -1,0 +1,393 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{article}
+\usepackage{ctex}
+\usepackage{fontspec}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{listings}
+\usepackage{xcolor}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!80!black}\bfseries,
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!70!black},
+  backgroundcolor=\color{gray!5},
+  frame=single,
+  rulecolor=\color{gray!30},
+  breaklines=true,
+  tabsize=4,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+  aboveskip=1em,
+  belowskip=1em,
+}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\newtcolorbox{interviewbox}[1][面试高频问题]{colback=orange!5,colframe=orange!60!black,fonttitle=\bfseries,title={#1},breakable}
+\newtcolorbox{practicebox}[1][动手练习]{colback=green!5,colframe=green!50!black,fonttitle=\bfseries,title={#1},breakable}
+
+\title{3.3 PPO 近端策略优化详解}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+\section{PPO 在 LLM 中的角色}
+
+PPO（Proximal Policy Optimization）是 RLHF 中最经典的强化学习算法，用于根据 Reward Model 的反馈优化 LLM 的生成策略。
+
+\begin{lstlisting}[language={}]
+完整 RLHF 流程:
+  Step 1: SFT（监督微调）→ 得到初始策略 π_sft
+  Step 2: 训练 Reward Model → 学会评估回答质量
+  Step 3: PPO 优化 → 用 RM 的反馈迭代改进策略
+\end{lstlisting}
+
+\section{强化学习基础概念（LLM 视角）}
+
+\subsection{概念映射}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+RL 概念 & LLM 中的对应 \\
+\midrule
+\textbf{环境（Environment）} & 用户的 prompt \\
+\textbf{状态（State）} & 已生成的 token 序列 \\
+\textbf{动作（Action）} & 选择下一个 token \\
+\textbf{策略（Policy）} & LLM 本身 $\pi_\theta(a_t | s_t)$ \\
+\textbf{奖励（Reward）} & Reward Model 的打分 \\
+\textbf{轨迹（Trajectory）} & 一次完整的生成过程 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{优化目标}
+
+\[
+\max_{\pi_\theta} \mathbb{E}_{x \sim D, y \sim \pi_\theta(\cdot|x)} \left[ R(x, y) - \beta \cdot D_{KL}(\pi_\theta \| \pi_{ref}) \right]
+\]
+
+\begin{itemize}
+  \item $R(x, y)$：Reward Model 对生成回答的评分
+  \item $D_{KL}$：KL 散度惩罚，防止策略偏离参考模型太远
+  \item $\beta$：KL 惩罚系数
+\end{itemize}
+
+\section{Reward Model（奖励模型）}
+
+\subsection{训练数据}
+
+\begin{lstlisting}[language={}]
+{
+    "prompt": "解释什么是黑洞",
+    "chosen": "黑洞是时空中引力极强的区域，连光都无法逃逸...",
+    "rejected": "黑洞就是一个很黑的洞。"
+}
+\end{lstlisting}
+
+\subsection{训练目标}
+
+Bradley-Terry 模型：
+
+\[
+\mathcal{L}_{RM} = -\mathbb{E}_{(x, y_w, y_l)} \left[ \log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l)) \right]
+\]
+
+让 RM 对好回答打更高分，对差回答打更低分。
+
+\subsection{RM 的架构}
+
+通常基于 LLM，去掉 language head，加一个标量输出头：
+
+\begin{lstlisting}
+class RewardModel(nn.Module):
+    def __init__(self, base_model):
+        super().__init__()
+        self.backbone = base_model  # LLM backbone
+        self.reward_head = nn.Linear(hidden_size, 1)  # 输出标量奖励
+
+    def forward(self, input_ids, attention_mask):
+        hidden = self.backbone(input_ids, attention_mask).last_hidden_state
+        # 取最后一个 token 的隐藏状态
+        last_hidden = hidden[:, -1, :]
+        reward = self.reward_head(last_hidden).squeeze(-1)
+        return reward
+\end{lstlisting}
+
+\section{PPO 算法详解}
+
+\subsection{策略梯度的基本思想}
+
+\[
+\nabla_\theta J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta} \left[ \sum_t \nabla_\theta \log \pi_\theta(a_t|s_t) \cdot A_t \right]
+\]
+
+直觉：
+\begin{itemize}
+  \item 如果动作 $a_t$ 的优势 $A_t > 0$（比平均好）$\to$ 增大该动作的概率
+  \item 如果 $A_t < 0$（比平均差）$\to$ 减小该动作的概率
+\end{itemize}
+
+\subsection{PPO 的核心：Clipped Objective}
+
+标准策略梯度的问题：一步更新太大可能导致策略崩溃。
+
+PPO 的解决方案：\textbf{限制每次更新的幅度}。
+
+\[
+\mathcal{L}^{CLIP}(\theta) = \mathbb{E}_t \left[ \min\left( r_t(\theta) A_t, \; \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon) A_t \right) \right]
+\]
+
+其中：
+
+\[
+r_t(\theta) = \frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_{old}}(a_t|s_t)}
+\]
+
+\begin{itemize}
+  \item $r_t(\theta)$：重要性采样比率（新策略 vs 旧策略）
+  \item $\epsilon$：裁剪范围（通常 0.2）
+  \item $A_t$：优势函数估计
+\end{itemize}
+
+\subsection{Clip 机制的直觉}
+
+\begin{lstlisting}[language={}]
+当 A_t > 0（好动作）:
+  r_t 增大 → 概率增大 → 但被 clip 在 1+ε，不会增太多
+
+当 A_t < 0（差动作）:
+  r_t 减小 → 概率减小 → 但被 clip 在 1-ε，不会减太多
+
+效果: 每次更新都是"小步走"，保证训练稳定
+\end{lstlisting}
+
+\subsection{优势函数估计（GAE）}
+
+使用 Generalized Advantage Estimation：
+
+\[
+A_t^{GAE} = \sum_{l=0}^{\infty} (\gamma \lambda)^l \delta_{t+l}
+\]
+
+\[
+\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)
+\]
+
+其中 $V(s)$ 是 Value Model（价值模型）的估计。
+
+\subsection{重要性采样}
+
+PPO 是 \textbf{on-policy} 算法，但通过重要性采样可以复用旧数据：
+
+\[
+\mathbb{E}_{x \sim p}[f(x)] = \mathbb{E}_{x \sim q}\left[\frac{p(x)}{q(x)} f(x)\right]
+\]
+
+在 PPO 中：
+\begin{itemize}
+  \item $p(x) = \pi_\theta$（当前策略）
+  \item $q(x) = \pi_{\theta_{old}}$（采样时的策略）
+  \item $r_t(\theta) = \pi_\theta / \pi_{\theta_{old}}$ 就是重要性权重
+\end{itemize}
+
+\section{RLHF-PPO 的完整流程}
+
+\subsection{四个模型}
+
+\begin{lstlisting}[language={}]
+┌──────────────────┐  ┌──────────────────┐
+│  Policy Model    │  │  Reference Model  │
+│  (正在训练的 LLM) │  │  (冻结的 SFT 模型) │
+│  π_θ             │  │  π_ref            │
+└──────────────────┘  └──────────────────┘
+
+┌──────────────────┐  ┌──────────────────┐
+│  Reward Model    │  │  Value Model     │
+│  (冻结的奖励模型) │  │  (估计状态价值)   │
+│  R_φ             │  │  V_ψ             │
+└──────────────────┘  └──────────────────┘
+\end{lstlisting}
+
+显存需求：4 个模型同时在 GPU 上 $\to$ 非常昂贵。
+
+\subsection{一个 PPO 迭代的步骤}
+
+\begin{lstlisting}
+# 伪代码
+for batch in dataloader:
+    prompts = batch["prompt"]
+
+    # === 1. 采样阶段（Rollout）===
+    with torch.no_grad():
+        # 用当前策略生成回答
+        responses = policy_model.generate(prompts)
+
+        # Reward Model 打分
+        rewards = reward_model(prompts, responses)
+
+        # Reference Model 计算 KL 惩罚
+        ref_logprobs = ref_model.log_prob(prompts, responses)
+        policy_logprobs_old = policy_model.log_prob(prompts, responses)
+
+        # 计算 KL 惩罚后的奖励
+        kl_penalty = beta * (policy_logprobs_old - ref_logprobs)
+        adjusted_rewards = rewards - kl_penalty
+
+        # Value Model 估计价值
+        values = value_model(prompts, responses)
+
+        # 计算 GAE 优势
+        advantages = compute_gae(adjusted_rewards, values)
+
+    # === 2. 优化阶段（PPO Update）===
+    for ppo_epoch in range(num_ppo_epochs):  # 通常 1-4 个 epoch
+        # 当前策略的 log 概率
+        policy_logprobs = policy_model.log_prob(prompts, responses)
+
+        # 重要性采样比率
+        ratio = torch.exp(policy_logprobs - policy_logprobs_old)
+
+        # PPO Clipped Loss
+        surr1 = ratio * advantages
+        surr2 = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * advantages
+        policy_loss = -torch.min(surr1, surr2).mean()
+
+        # Value Loss
+        value_pred = value_model(prompts, responses)
+        value_loss = F.mse_loss(value_pred, returns)
+
+        # 总 Loss
+        loss = policy_loss + vf_coef * value_loss
+
+        loss.backward()
+        optimizer.step()
+\end{lstlisting}
+
+\subsection{使用 TRL 库}
+
+\begin{lstlisting}
+from trl import PPOTrainer, PPOConfig, AutoModelForCausalLMWithValueHead
+
+# 配置
+ppo_config = PPOConfig(
+    learning_rate=1.41e-5,
+    batch_size=128,
+    mini_batch_size=16,
+    ppo_epochs=4,
+    kl_penalty="kl",
+    init_kl_coef=0.2,
+    target_kl=6.0,
+    clip_range=0.2,
+    vf_coef=0.1,
+)
+
+# 策略模型（带 Value Head）
+model = AutoModelForCausalLMWithValueHead.from_pretrained("sft_model")
+ref_model = AutoModelForCausalLMWithValueHead.from_pretrained("sft_model")
+
+# PPO Trainer
+ppo_trainer = PPOTrainer(
+    config=ppo_config,
+    model=model,
+    ref_model=ref_model,
+    tokenizer=tokenizer,
+)
+
+# 训练循环
+for batch in dataloader:
+    query_tensors = batch["input_ids"]
+
+    # 生成回答
+    response_tensors = ppo_trainer.generate(query_tensors, max_new_tokens=256)
+
+    # 计算奖励
+    rewards = [reward_model(q, r) for q, r in zip(query_tensors, response_tensors)]
+
+    # PPO 更新
+    stats = ppo_trainer.step(query_tensors, response_tensors, rewards)
+\end{lstlisting}
+
+\section{PPO 的超参数}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+超参数 & 推荐值 & 说明 \\
+\midrule
+clip\_range ($\epsilon$) & 0.2 & PPO 裁剪范围 \\
+ppo\_epochs & 1--4 & 每批数据的 PPO 更新次数 \\
+kl\_coef ($\beta$) & 0.1--0.2 & KL 惩罚系数 \\
+learning\_rate & 1e-6 \textasciitilde{} 5e-5 & 策略模型学习率 \\
+vf\_coef & 0.1 & Value Loss 的权重 \\
+gamma & 1.0 & 折扣因子（LLM 中通常为 1） \\
+lam (GAE $\lambda$) & 0.95 & GAE 参数 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{PPO 训练的常见问题}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+问题 & 原因 & 解决方案 \\
+\midrule
+Reward hacking & 模型找到 RM 的漏洞，获得高分但回答质量差 & 改进 RM，增加 KL 惩罚 \\
+KL 散度爆炸 & 策略偏离参考模型太远 & 增大 $\beta$，减小学习率 \\
+训练不稳定 & PPO 超参数不当 & 减小 clip\_range，增加 warmup \\
+模式坍缩 & 模型只生成少数几种回答 & 增加 entropy bonus \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{面试高频问题}
+
+\begin{interviewbox}
+\begin{enumerate}
+  \item \textbf{PPO 的核心思想是什么？} \\
+    $\to$ 通过裁剪重要性采样比率，限制每次策略更新的幅度，保证训练稳定
+
+  \item \textbf{PPO 的 Clip 机制有什么作用？} \\
+    $\to$ 防止策略更新过大导致崩溃，保证"小步走"
+
+  \item \textbf{RLHF 需要几个模型？分别是什么？} \\
+    $\to$ 4 个：Policy Model, Reference Model, Reward Model, Value Model
+
+  \item \textbf{什么是重要性采样？在 PPO 中的作用？} \\
+    $\to$ 用旧策略采样的数据来估计新策略的期望，允许数据复用
+
+  \item \textbf{什么是 Reward Hacking？如何缓解？} \\
+    $\to$ 模型利用 RM 的漏洞获得高分但实际质量差；用 KL 惩罚和更好的 RM 缓解
+
+  \item \textbf{PPO 和 DPO 的区别？} \\
+    $\to$ PPO 是在线 RL，需要 RM 和采样；DPO 是离线优化，直接用偏好数据
+\end{enumerate}
+\end{interviewbox}
+
+\section{动手练习}
+
+\begin{practicebox}
+\begin{enumerate}
+  \item 用 TRL 的 PPOTrainer 训练一个简单的 RLHF 模型
+  \item 训练一个 Reward Model
+  \item 实现 GAE 优势函数估计
+  \item 观察 KL 散度在训练过程中的变化
+  \item 对比 PPO 和 DPO 的训练效果和稳定性
+\end{enumerate}
+\end{practicebox}
+
+\end{document}
