@@ -1,0 +1,56 @@
+program: train_orientation_z.py
+
+project: lce-forward-sweep-z-new
+
+name: ablation-encode-model-batchsize-z
+
+method: grid
+
+metric:
+  name: val_r2
+  goal: maximize
+
+parameters:
+  model_type:
+    distribution: categorical
+    values: ['unet16', 'unet16_z_light']
+
+  displacement_keys:
+    distribution: categorical
+    values: ['disp_corot_z', 'disp_abs_z']
+
+  material_encoding_type:
+    value: '3channel'
+
+  batch_size:
+    value: 128
+
+  learning_rate:
+    value: 1e-3
+  weight_decay:
+    value: 1e-3
+  bc_loss_weight:
+    value: 0.0
+  loss_type:
+    value: 'mse'
+  random_seed:
+    value: 42
+
+  use_cosine_scheduler:
+    value: false
+  warmup_epochs:
+    value: 12
+  scheduler_patience:
+    value: 8
+  early_stop_patience:
+    value: 30
+  wandb_group_strategy:
+    value: ablation
+  wandb_tags_auto:
+    value: true
+
+command:
+  - ${env}
+  - python
+  - ${program}
+  - ${args}
