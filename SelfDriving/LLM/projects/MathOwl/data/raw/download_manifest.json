@@ -1,0 +1,52 @@
+{
+  "generated_at_utc": "2026-03-13T02:31:56.144396+00:00",
+  "output_root": "D:\\Academy\\LLM\\projects\\MathOwl\\data\\raw",
+  "cache_root": "D:\\Academy\\LLM\\projects\\MathOwl\\.cache\\hf_datasets",
+  "datasets": [
+    {
+      "key": "spreadsheetqa",
+      "requested_hf_id": "TableQAKit/SpreadSheetQA",
+      "requested_config_name": null,
+      "resolved_hf_id": "TableQAKit/SpreadSheetQA",
+      "resolved_config_name": null,
+      "use_streaming": false,
+      "role": "active main-training candidate for non-multimodal table + arithmetic tool use",
+      "status": "ready",
+      "pending_reason": null,
+      "available_splits": [
+        "train",
+        "dev",
+        "test"
+      ],
+      "selected_splits": [
+        "train",
+        "dev",
+        "test"
+      ],
+      "source_mode": "repo_files",
+      "files": [
+        {
+          "split": "train",
+          "rows": 13568,
+          "repo_filename": "train.json",
+          "output_path": "D:\\Academy\\LLM\\projects\\MathOwl\\data\\raw\\spreadsheetqa\\train.jsonl",
+          "status": "written"
+        },
+        {
+          "split": "dev",
+          "rows": 1399,
+          "repo_filename": "dev.json",
+          "output_path": "D:\\Academy\\LLM\\projects\\MathOwl\\data\\raw\\spreadsheetqa\\dev.jsonl",
+          "status": "written"
+        },
+        {
+          "split": "test",
+          "rows": 1761,
+          "repo_filename": "test.json",
+          "output_path": "D:\\Academy\\LLM\\projects\\MathOwl\\data\\raw\\spreadsheetqa\\test.jsonl",
+          "status": "written"
+        }
+      ]
+    }
+  ]
+}

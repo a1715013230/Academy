@@ -56,14 +56,18 @@
   - 第二张 A100 不纳入这次 v1 发车路径
   - 如果后续要吃满双卡，先本地补 `device_map/local_rank` 分布式适配，再重做 preflight
 
-### 结论 3：当前首发命令必须和恢复策略分开写
+### 结论 3：恢复入口和正式输出目录保护已经补齐
 
-- 首发命令今天已经能冻结。
-- 但恢复策略仍有一个显式缺口：
-  - 当前 `05_train_sft.py` 会保存 checkpoint
-  - 但 CLI 还没有暴露 `resume_from_checkpoint`
-  - 且脚本里固定了 `overwrite_output_dir=True`
-- 所以正式发车前，必须把“恢复入口”作为 preflight gate 写清楚，不能在租卡后再临时处理。
+- 当前状态：
+  - `05_train_sft.py` 已显式暴露 `--resume-from-checkpoint`
+  - 恢复路径会走 `trainer.train(resume_from_checkpoint=...)`
+  - 已有训练产物的输出目录，如果没传 resume，会被脚本直接拒绝
+  - `overwrite_output_dir=False` 已就位
+- 工程含义：
+  - “首发命令”和“恢复命令”现在都可以冻结
+  - paid run 不再默认暴露在误覆盖正式输出目录的风险下
+- 当前未关闭的 launch 级问题仍然只有：
+  - 双卡 distributed `QLoRA` 路线尚未补齐
 
 ## Phase 1 正式 SFT 排期
 
@@ -141,7 +145,9 @@
 - [x] 冻结模型路径、数据路径、输出路径命名规则
 - [x] 冻结首发命令草案
 - [x] 把“先本地验证、后租卡正式跑”的顺序写成硬规则
-- [ ] 在真正租卡前，补齐恢复入口 preflight
+- [x] 补齐恢复入口和正式输出目录保护
+- [x] 冻结本地迁移包与远端 preflight 模板
+- [x] 冻结模型/数据/训练脚本 SHA256 资产 manifest
 
 ### 正式发车日
 
@@ -165,4 +171,4 @@
 
 ## 当前单一步
 
-- 先把 `sft_launch_spec.md` 冻结为正式发车依据，然后只在 preflight 过关后启动 `SFT`
+- 等租机主机到位后，按冻结好的资产 manifest 和 preflight pack 做一次真实 host-side 迁移校验，再启动正式 `SFT`

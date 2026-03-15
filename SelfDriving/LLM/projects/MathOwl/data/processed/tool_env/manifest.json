@@ -1,0 +1,183 @@
+{
+  "generated_at_utc": "2026-03-12T12:48:24.215859+00:00",
+  "tools": {
+    "calculator": {
+      "signature": "calculator(expr: str) -> {\"value\": number | null, \"error\": str | null}",
+      "allowed_operators": [
+        "+",
+        "-",
+        "*",
+        "/",
+        "//",
+        "%",
+        "**",
+        "unary +",
+        "unary -"
+      ]
+    },
+    "table_ops": {
+      "signature": "table_ops(op: str, table: str | object, args: object) -> {\"result\": object, \"error\": str | null}",
+      "supported_ops": [
+        "select_column",
+        "filter_rows",
+        "sort_rows",
+        "count",
+        "sum",
+        "max",
+        "min",
+        "argmax",
+        "argmin"
+      ],
+      "supported_table_shapes": [
+        "header_rows",
+        "columns_data"
+      ]
+    }
+  },
+  "demo_registry": {
+    "wtq_demo": {
+      "source_shape": "header_rows",
+      "row_count": 3,
+      "columns": [
+        "Year",
+        "Division",
+        "League",
+        "Regular Season",
+        "Avg. Attendance"
+      ]
+    },
+    "tablebench_demo": {
+      "source_shape": "columns_data",
+      "row_count": 3,
+      "columns": [
+        "season",
+        "tropical lows",
+        "tropical cyclones",
+        "severe tropical cyclones"
+      ]
+    }
+  },
+  "smoke_tests": [
+    {
+      "name": "calculator_arithmetic",
+      "call": {
+        "tool": "calculator",
+        "expr": "2 * (3 + 4) - 5 / 5"
+      },
+      "expected": 13,
+      "expected_error": null,
+      "actual": 13,
+      "error": null,
+      "passed": true
+    },
+    {
+      "name": "calculator_division_by_zero",
+      "call": {
+        "tool": "calculator",
+        "expr": "1 / 0"
+      },
+      "expected": null,
+      "expected_error": "Division by zero.",
+      "actual": {
+        "value": null,
+        "error": "Division by zero."
+      },
+      "error": "Division by zero.",
+      "passed": true
+    },
+    {
+      "name": "wtq_select_column",
+      "call": {
+        "tool": "table_ops",
+        "op": "select_column",
+        "table": "wtq_demo",
+        "args": {
+          "column": "Year"
+        }
+      },
+      "expected": [
+        "2001",
+        "2002",
+        "2003"
+      ],
+      "expected_error": null,
+      "actual": [
+        "2001",
+        "2002",
+        "2003"
+      ],
+      "error": null,
+      "passed": true
+    },
+    {
+      "name": "wtq_count_filtered_rows",
+      "call": {
+        "tool": "table_ops",
+        "op": "count",
+        "table": "wtq_demo",
+        "args": {
+          "where": {
+            "column": "League",
+            "operator": "==",
+            "value": "USL A-League"
+          }
+        }
+      },
+      "expected": 3,
+      "expected_error": null,
+      "actual": 3,
+      "error": null,
+      "passed": true
+    },
+    {
+      "name": "tablebench_sum_numeric_column",
+      "call": {
+        "tool": "table_ops",
+        "op": "sum",
+        "table": "tablebench_demo",
+        "args": {
+          "column": "tropical cyclones"
+        }
+      },
+      "expected": 23,
+      "expected_error": null,
+      "actual": 23,
+      "error": null,
+      "passed": true
+    },
+    {
+      "name": "tablebench_argmax_return_column",
+      "call": {
+        "tool": "table_ops",
+        "op": "argmax",
+        "table": "tablebench_demo",
+        "args": {
+          "column": "tropical lows",
+          "return_column": "season"
+        }
+      },
+      "expected": "1991 - 92",
+      "expected_error": null,
+      "actual": "1991 - 92",
+      "error": null,
+      "passed": true
+    },
+    {
+      "name": "invalid_table_op",
+      "call": {
+        "tool": "table_ops",
+        "op": "join_tables",
+        "table": "wtq_demo",
+        "args": {}
+      },
+      "expected": null,
+      "expected_error": "Unsupported table op `join_tables`.",
+      "actual": {
+        "result": null,
+        "error": "Unsupported table op `join_tables`."
+      },
+      "error": "Unsupported table op `join_tables`.",
+      "passed": true
+    }
+  ]
+}
