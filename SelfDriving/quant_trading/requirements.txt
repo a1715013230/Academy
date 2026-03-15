@@ -1,0 +1,7 @@
+vnpy>=3.0.0
+vnpy_ctastrategy
+pandas>=1.5.0
+numpy>=1.23.0
+akshare>=1.10.0
+tushare>=1.4.0
+matplotlib>=3.6.0

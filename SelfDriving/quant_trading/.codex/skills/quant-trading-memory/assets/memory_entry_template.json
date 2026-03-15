@@ -1,0 +1,28 @@
+{
+  "task": "示例：修复回测口径并重跑v3",
+  "strategy": "volume_breakout_v3",
+  "symbol": "300760.SZ",
+  "period": "2025-01-01~2026-02-11",
+  "metrics": {
+    "return_pct": -11.24,
+    "sharpe": -0.43,
+    "max_dd_pct": -30.52,
+    "trades": 131
+  },
+  "changed_files": [
+    "batch_backtest.py",
+    "backtest/engine.py"
+  ],
+  "commands": [
+    "python batch_backtest.py v3"
+  ],
+  "notes": "统一百分比口径，移除前视偏差",
+  "next_action": "更新STRATEGY_REPORT.md并复核风险点",
+  "tags": [
+    "bugfix",
+    "backtest"
+  ],
+  "extra": {
+    "dataset": "csv_data/*_2025_2026.csv"
+  }
+}
