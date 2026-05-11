@@ -1,0 +1,104 @@
+﻿[
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\模板_阶段总结.md",
+        "To":  "00_总计划\\00_模板\\模板_阶段总结.md",
+        "Reason":  "模板集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\模板_每日进度记录.md",
+        "To":  "00_总计划\\00_模板\\模板_每日进度记录.md",
+        "Reason":  "模板集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\模板_实验记录.md",
+        "To":  "00_总计划\\00_模板\\模板_实验记录.md",
+        "Reason":  "模板集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\给Claude的Abaqus并行运行负责人Prompt.md",
+        "To":  "00_总计划\\01_Prompts\\给Claude的Abaqus并行运行负责人Prompt.md",
+        "Reason":  "Prompt集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\给Claude的Demo与数据集设计评审Prompt.md",
+        "To":  "00_总计划\\01_Prompts\\给Claude的Demo与数据集设计评审Prompt.md",
+        "Reason":  "Prompt集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\给Claude的Stage0a前置方案评审Prompt.md",
+        "To":  "00_总计划\\01_Prompts\\给Claude的Stage0a前置方案评审Prompt.md",
+        "Reason":  "Prompt集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\给Claude的方案可行性评估Prompt.md",
+        "To":  "00_总计划\\01_Prompts\\给Claude的方案可行性评估Prompt.md",
+        "Reason":  "Prompt集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\给并行窗口的Stage0b并行压测与运行Prompt.md",
+        "To":  "00_总计划\\01_Prompts\\给并行窗口的Stage0b并行压测与运行Prompt.md",
+        "Reason":  "Prompt集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\给并行窗口的Stage0b最佳组合正式运行与资料回传Prompt.md",
+        "To":  "00_总计划\\01_Prompts\\给并行窗口的Stage0b最佳组合正式运行与资料回传Prompt.md",
+        "Reason":  "Prompt集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\给Claude的当前进度汇报_2026-05-08.md",
+        "To":  "00_总计划\\02_评审回应\\给Claude的当前进度汇报_2026-05-08.md",
+        "Reason":  "外部评审与汇报集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "00_总计划\\Claude评审回应_Stage0a前置_2026-05-08.md",
+        "To":  "00_总计划\\02_评审回应\\Claude评审回应_Stage0a前置_2026-05-08.md",
+        "Reason":  "外部评审与汇报集中管理"
+    },
+    {
+        "Status":  "moved",
+        "From":  "02_Abaqus鲁棒性验证\\task_plan.md",
+        "To":  "02_Abaqus鲁棒性验证\\99_执行记录\\task_plan.md",
+        "Reason":  "阶段执行过程记录归档"
+    },
+    {
+        "Status":  "moved",
+        "From":  "02_Abaqus鲁棒性验证\\findings.md",
+        "To":  "02_Abaqus鲁棒性验证\\99_执行记录\\findings.md",
+        "Reason":  "阶段执行过程记录归档"
+    },
+    {
+        "Status":  "moved",
+        "From":  "02_Abaqus鲁棒性验证\\progress.md",
+        "To":  "02_Abaqus鲁棒性验证\\99_执行记录\\progress.md",
+        "Reason":  "阶段执行过程记录归档"
+    },
+    {
+        "Status":  "moved",
+        "From":  "03_Stage0_姿态可控性验证\\P0_前置补验证执行记录\\task_plan.md",
+        "To":  "03_Stage0_姿态可控性验证\\99_执行记录\\P0_task_plan.md",
+        "Reason":  "P0执行过程记录归档"
+    },
+    {
+        "Status":  "moved",
+        "From":  "03_Stage0_姿态可控性验证\\P0_前置补验证执行记录\\findings.md",
+        "To":  "03_Stage0_姿态可控性验证\\99_执行记录\\P0_findings.md",
+        "Reason":  "P0执行过程记录归档"
+    },
+    {
+        "Status":  "moved",
+        "From":  "03_Stage0_姿态可控性验证\\P0_前置补验证执行记录\\progress.md",
+        "To":  "03_Stage0_姿态可控性验证\\99_执行记录\\P0_progress.md",
+        "Reason":  "P0执行过程记录归档"
+    }
+]

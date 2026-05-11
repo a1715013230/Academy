@@ -1,0 +1,12 @@
+{
+  "dataset": "d1_500_cases",
+  "count": 500,
+  "seed": 20260511,
+  "output_dir": "D:\\Academy\\shcolar\\3D_LCE_MAGNET\\thick_bar\\data\\d1_500_cases",
+  "manifest_csv": "D:\\Academy\\shcolar\\3D_LCE_MAGNET\\thick_bar\\data\\d1_500_cases\\d1_500_manifest.csv",
+  "families": {
+    "bend_twist": 150,
+    "bending": 200,
+    "twist": 150
+  }
+}
