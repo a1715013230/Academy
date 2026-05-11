@@ -134,6 +134,48 @@ def write_records(records: list[dict[str, Any]], path: Path) -> None:
         writer.writerows(records)
 
 
+def write_queue_summary(records: list[dict[str, Any]], path: Path) -> dict[str, Any]:
+    """Write aggregate queue status without assuming every Abaqus case converges.
+
+    D1/D2 datasets are expected to contain a small number of physically or
+    numerically invalid designs. A single failed case should be recorded and
+    skipped, not abort the remaining queue.
+    """
+
+    completed_status = {"completed", "skipped_existing"}
+    failed_records = [record for record in records if record.get("status") not in completed_status]
+    summary = {
+        "records_path": str(path),
+        "records_csv": str(path.with_suffix(".csv")),
+        "attempted": len(records),
+        "completed_or_existing": sum(1 for r in records if r.get("status") in completed_status),
+        "completed": sum(1 for r in records if r.get("status") == "completed"),
+        "skipped_existing": sum(1 for r in records if r.get("status") == "skipped_existing"),
+        "failed": len(failed_records),
+        "completion_rate": (sum(1 for r in records if r.get("status") in completed_status) / len(records)) if records else 0.0,
+        "failed_cases": [
+            {
+                "case_id": record.get("case_id"),
+                "case_name": record.get("case_name"),
+                "mesh": record.get("mesh"),
+                "status": record.get("status"),
+                "return_code": record.get("return_code"),
+                "log_path": record.get("log_path"),
+                "output_dir": record.get("output_dir"),
+                "error": record.get("error", ""),
+            }
+            for record in failed_records
+        ],
+    }
+    summary_path = path.parent / f"{path.stem}_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    if failed_records:
+        write_records(summary["failed_cases"], path.parent / f"{path.stem}_failed_cases.json")
+    latest_path = path.parent / "manifest_parallel_queue_latest.json"
+    latest_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return summary
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
@@ -149,6 +191,11 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=14400)
     parser.add_argument("--element-type", default="C3D8H")
     parser.add_argument("--bc-type", default="left_clamped")
+    parser.add_argument(
+        "--strict-exit-code",
+        action="store_true",
+        help="Return non-zero when any case fails. Default records failures but exits 0 so long queues can finish.",
+    )
     args = parser.parse_args()
 
     manifest = Path(args.manifest)
@@ -187,16 +234,31 @@ def main() -> int:
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         future_map = {executor.submit(run_task, task, args, design_dir, result_root): task for task in tasks}
         for future in as_completed(future_map):
-            record = future.result()
+            task = future_map[future]
+            try:
+                record = future.result()
+            except Exception as exc:  # noqa: BLE001 - queue must record the failed case and continue.
+                row = task["row"]
+                record = {
+                    "case_id": row.get("case_id", ""),
+                    "case_name": row.get("case_name", ""),
+                    "mesh": task.get("mesh", ""),
+                    "status": "failed_exception",
+                    "completed": False,
+                    "return_code": "",
+                    "elapsed_seconds": "",
+                    "output_dir": str(output_folder(result_root, row, task["mesh"])),
+                    "log_path": "",
+                    "error": repr(exc),
+                }
             records.append(record)
             print(f"[manifest-queue] {record['case_id']} {record['mesh']} {record['status']} {record.get('elapsed_seconds', '')}", flush=True)
             write_records(records, records_path)
+            write_queue_summary(records, records_path)
 
-    completed = sum(1 for r in records if r.get("status") in {"completed", "skipped_existing"})
-    failed = sum(1 for r in records if r.get("status") == "failed")
-    summary = {"records_path": str(records_path), "attempted": len(records), "completed_or_existing": completed, "failed": failed}
+    summary = write_queue_summary(records, records_path)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-    return 0 if failed == 0 else 2
+    return 2 if args.strict_exit_code and summary["failed"] else 0
 
 
 if __name__ == "__main__":

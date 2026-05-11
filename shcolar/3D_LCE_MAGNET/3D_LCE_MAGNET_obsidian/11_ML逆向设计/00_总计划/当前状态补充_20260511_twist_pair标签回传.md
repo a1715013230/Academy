@@ -13,7 +13,7 @@ Demo 2 `twist encoding` 已更新为 `Go`。
 | 本地 top pair 复核 | 已运行，20 个候选 pair 中 17 个完成验证并通过 |
 | 远端轻量打包脚本 | 已新增 `thick_bar/scripts/package_stage0b_pair_labels.py` |
 | 本地 centerline 复核脚本 | 已新增 `thick_bar/scripts/verify_stage0b_twist_pairs_centerline.py` |
-| 并行窗口回传 prompt | 已新增 `00_总计划/01_Prompts/给并行窗口的Stage0b_twist_pair标签回传Prompt.md` |
+| 并行窗口回传 prompt | 已新增 `00_总计划/01_Prompts/02_并行运行窗口/给并行窗口的Stage0b_twist_pair标签回传Prompt.md` |
 
 ## 当前最优 pair
 

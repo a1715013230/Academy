@@ -1,0 +1,3 @@
+display_name: 3D LCE MAGNET Workflow
+short_description: Project workflow guardrails for 3D_LCE_MAGNET Abaqus, ML inverse design, records, and Git sync.
+default_prompt: Use this skill when working on D:\Academy\shcolar\3D_LCE_MAGNET to enforce project-specific records, validation, file classification, and Git hygiene.
